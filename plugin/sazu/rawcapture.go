@@ -3,6 +3,7 @@ package sazu
 import (
 	"encoding/binary"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,7 +69,12 @@ type RawCapture struct {
 
 	mu      sync.Mutex
 	entries map[rawKey]capturedEntry
-	order   []rawKey // insertion order, oldest first, for capacity eviction
+	// order is the pending keys in insertion order, oldest first, for
+	// capacity eviction. Take does not remove a key from it (that would be
+	// O(n) per request), so it also holds keys already claimed; Put
+	// compacts it to the pending ones once it is twice the capacity, so it
+	// stays bounded although the table, emptied by Take, never fills.
+	order []rawKey
 }
 
 // NewRawCapture returns a RawCapture holding at most capacity unclaimed
@@ -95,11 +101,46 @@ func (c *RawCapture) Put(addr net.Addr, raw []byte) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.capacity {
+	entry := capturedEntry{raw: cp, expires: time.Now().Add(c.ttl)}
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = entry // already queued in order
+		return
+	}
+	if len(c.entries) >= c.capacity {
 		c.evictOldestLocked()
 	}
-	c.entries[key] = capturedEntry{raw: cp, expires: time.Now().Add(c.ttl)}
+	c.entries[key] = entry
 	c.order = append(c.order, key)
+	if len(c.order) > c.orderLimit() {
+		c.compactOrderLocked()
+	}
+}
+
+// orderLimit is the length past which Put compacts c.order.
+func (c *RawCapture) orderLimit() int {
+	return max(2*c.capacity, 64)
+}
+
+// compactOrderLocked keeps in c.order only the keys still pending, oldest
+// first, in a new array: the old one, and the claimed keys' address strings
+// it holds, are freed. A key claimed and put again is in c.order twice; its
+// last place is the pending entry's. Callers must hold c.mu.
+func (c *RawCapture) compactOrderLocked() {
+	live := make([]rawKey, 0, len(c.entries))
+	seen := make(map[rawKey]struct{}, len(c.entries))
+	for i := len(c.order) - 1; i >= 0; i-- {
+		k := c.order[i]
+		if _, ok := c.entries[k]; !ok {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		live = append(live, k)
+	}
+	slices.Reverse(live)
+	c.order = live
 }
 
 // evictOldestLocked drops entries from the front of c.order until one
