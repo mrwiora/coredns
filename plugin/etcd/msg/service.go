@@ -149,7 +149,7 @@ func split255(s string) []string {
 	sx := []string{}
 	p, i := 0, 255
 	for {
-		if i > len(s) {
+		if i >= len(s) {
 			sx = append(sx, s[p:])
 			break
 		}
@@ -165,6 +165,9 @@ func targetStrip(name string, targetStrip int) string {
 	offset, end := 0, false
 	for range targetStrip {
 		offset, end = dns.NextLabel(name, offset)
+		if end {
+			break
+		}
 	}
 	if end {
 		// We overshot the name, use the original one.
