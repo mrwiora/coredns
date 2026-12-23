@@ -226,6 +226,11 @@ that isn't a valid zone — one apex SOA, apex NS records, no apex DS, RFC
 incomplete or wrong (`ERR_INVALID_ZONE_CONTENT`). A zone without content
 yet answers SERVFAIL to everything but its DNSKEY RRset and version.
 
+The *cache* plugin passes over the names in this plugin's zones, so that a
+push is visible at once and clients read current versions. With `sazu .`
+that is every name: give a resolver (*forward* with *cache*) its own server
+block.
+
 ### Replay protection
 
 A signed UPDATE stays cryptographically valid until its SIG(0) expires.

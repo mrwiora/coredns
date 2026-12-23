@@ -133,6 +133,11 @@ func (s *Sazu) updateLockFor(zone string) *sync.Mutex {
 
 func (s *Sazu) Name() string { return "sazu" }
 
+// CacheBypassZones implements cache.ZoneBypasser: what is pushed is served
+// as soon as it is acknowledged, and a client signing its next message must
+// read the zone's current version, not a cached one.
+func (s *Sazu) CacheBypassZones() []string { return s.Zones }
+
 // ServeDNS implements plugin.Handler. s.Zones (from the Corefile) sets
 // this instance's *static scope* -- e.g. "." to accept any domain at
 // all, or a narrower umbrella zone to only accept subdomains delegated
