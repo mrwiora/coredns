@@ -866,6 +866,9 @@ a real-world test isn't mistaken for a production trial run:
 * **In-memory only if `db` is omitted.** Persistence via `db PATH` (SQLite)
   is available and tested; without it, restarting the server loses every
   onboarded zone and pinned key.
+* **No `db` on MIPS.** The SQLite driver (modernc.org/sqlite) does not
+  support `linux/mips` or `linux/mips64le`; builds for those platforms
+  leave it out, and `db PATH` fails at startup there.
 * **Onboarding is two round trips, not one.** `publish-trust` establishes
   the KSK/ZSK trust relationship and `publish-zone` pushes content
   separately — a zone is briefly "trusted but empty" in between,
