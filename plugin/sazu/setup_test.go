@@ -1,7 +1,9 @@
 package sazu
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -322,5 +324,70 @@ func TestParseMaxZoneSize(t *testing.T) {
 		if _, err := parseSazu(caddy.NewTestController("dns", "sazu . {\n"+bad+"\n}")); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
+	}
+}
+
+// TestReloadSharesState: while the Corefile is reloaded, the old and the new
+// instance overlap, and either may accept an update.
+func TestReloadSharesState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sazu.db")
+	instance := func(extra string) (*state, *caddy.Controller) {
+		t.Helper()
+		c := caddy.NewTestController("dns", "sazu . {\ndb "+path+"\n"+extra+"\n}")
+		cfg, err := parseSazu(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := openState(c, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, c
+	}
+	before, _ := instance("")
+	after, _ := instance("")
+	if after != before {
+		t.Error("a reload that changes no limit has to carry on with the same state and quotas")
+	}
+	changed, _ := instance("rate_limit 1 1")
+	if changed.rate == before.rate || changed.limits.fullPushesPerDay != 1 {
+		t.Error("changed limits aren't in effect")
+	}
+	before.versions.Set("example.org.", 7) // accepted by the old instance
+	if v := changed.versions.Get("example.org."); v != 7 {
+		t.Errorf("the new instance has version %d, want 7", v)
+	}
+	if &before.locks != &changed.locks {
+		t.Error("the instances don't share their locks")
+	}
+
+	abs, _ := filepath.Abs(path)
+	for range 2 {
+		if err := before.release(abs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := changed.db.LoadVersions(); err != nil {
+		t.Errorf("the db was closed while an instance still used it: %v", err)
+	}
+
+	// A db restored from a backup is loaded, not the old one served on.
+	if runtime.GOOS != "windows" { // which can't rename an open file
+		if err := os.Rename(path, path+".old"); err != nil {
+			t.Fatal(err)
+		}
+		restored, _ := instance("")
+		if restored.zoneState == changed.zoneState || restored.versions.Get("example.org.") != 0 {
+			t.Error("a replaced db wasn't loaded")
+		}
+		if err := restored.release(abs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := changed.release(abs); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := zoneStates[abs]; ok {
+		t.Error("the state is kept after its last user is gone")
 	}
 }

@@ -231,6 +231,10 @@ push is visible at once and clients read current versions. With `sazu .`
 that is every name: give a resolver (*forward* with *cache*) its own server
 block.
 
+Server blocks with the same `db` share the zones, versions and quotas, and
+so do the old and the new instance during a reload. To restore a backup of
+the `db`, stop the server first.
+
 ### Replay protection
 
 A signed UPDATE stays cryptographically valid until its SIG(0) expires.

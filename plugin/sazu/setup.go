@@ -2,8 +2,10 @@ package sazu
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/coredns/caddy"
@@ -69,26 +71,40 @@ func setup(c *caddy.Controller) error {
 	return nil
 }
 
-// state is everything about the zones that outlives one request. Server
-// blocks with the same db -- one per transport, say -- share one state, and
-// with it the locks and limits: a push over HTTPS is served on port 53 at
-// once, and one block can't apply an update another one knows to be stale.
-type state struct {
-	limits   limits
+// zoneState is everything known about the zones. There is one per db in the
+// process, shared by the server blocks using it -- one per transport, say --
+// and by the old and the new instance that overlap while the Corefile is
+// reloaded. An update accepted by one is so known to all, and serialized by
+// the same locks: a push over HTTPS is served on port 53 at once, and none
+// can apply an update another one knows to be stale.
+type zoneState struct {
 	store    *Store
 	keys     *KeyRegistry
 	contacts *ContactRegistry
 	versions *VersionRegistry
 	pending  *PendingRollovers
+	db       *DB
+	locks    zoneLocks
+
+	// file identifies the db: one put in its place is loaded anew.
+	file os.FileInfo
+	refs int
+	// latest is the state the last instance uses, whose counters a reload
+	// that doesn't change the limits carries on with.
+	latest *state
+}
+
+// state is a zoneState and the limits an instance enforces on it.
+type state struct {
+	*zoneState
+	limits   limits
 	segments *SegmentStore
 	rate     *RateLimiter
 	ip       *IPRateLimiter
 	chain    *ChainLimiter
-	db       *DB
-	locks    zoneLocks
 }
 
-// limits are the settings blocks sharing a state have to agree on.
+// limits are the settings server blocks sharing a db have to agree on.
 type limits struct {
 	fullPushesPerDay          int
 	keyManagementPushesPerDay int
@@ -97,76 +113,124 @@ type limits struct {
 	maxZoneSize               int
 }
 
+func newState(zs *zoneState, l limits) *state {
+	return &state{
+		zoneState: zs,
+		limits:    l,
+		segments:  NewSegmentStore(l.maxZoneSize),
+		rate:      NewRateLimiter(l.fullPushesPerDay, l.keyManagementPushesPerDay),
+		ip:        NewIPRateLimiter(l.ipUpdatesPerMinute),
+		chain:     NewChainLimiter(DefaultChainAttemptsPerHour),
+	}
+}
+
+var (
+	zoneStatesMu sync.Mutex
+	zoneStates   = make(map[string]*zoneState) // by absolute path of the db
+)
+
 type stateKey struct{ dbPath string }
 
 // openState returns the state for cfg: the one another block of this server
-// already opened from the same db, or a new one.
+// already uses with the same db, or a new one.
 func openState(c *caddy.Controller, cfg sazuConfig) (*state, error) {
-	key := stateKey{cfg.dbPath}
-	if cfg.dbPath != "" {
-		if abs, err := filepath.Abs(cfg.dbPath); err == nil {
-			key.dbPath = abs
-		}
-		if st, ok := c.Get(key).(*state); ok {
-			if st.limits != cfg.limits {
-				return nil, fmt.Errorf("server blocks using db %s must have the same rate_limit, ip_rate_limit, rollover_hold_down and max_zone_size", cfg.dbPath)
-			}
-			return st, nil
-		}
-	}
-
-	st := &state{
-		limits:   cfg.limits,
-		store:    NewStore(),
-		keys:     NewKeyRegistry(),
-		contacts: NewContactRegistry(),
-		versions: NewVersionRegistry(),
-		pending:  NewPendingRollovers(),
-		segments: NewSegmentStore(cfg.limits.maxZoneSize),
-		rate:     NewRateLimiter(cfg.limits.fullPushesPerDay, cfg.limits.keyManagementPushesPerDay),
-		ip:       NewIPRateLimiter(cfg.limits.ipUpdatesPerMinute),
-		chain:    NewChainLimiter(DefaultChainAttemptsPerHour),
-	}
 	if cfg.dbPath == "" {
 		// §6.3 and §8.2 need versions and pending rollovers to survive a
 		// restart; without them, old control messages could apply again.
 		log.Warning("no db configured: zones, keys and versions are lost on restart, use this for testing only")
+		return newState(&zoneState{
+			store:    NewStore(),
+			keys:     NewKeyRegistry(),
+			contacts: NewContactRegistry(),
+			versions: NewVersionRegistry(),
+			pending:  NewPendingRollovers(),
+		}, cfg.limits), nil
+	}
+
+	path, err := filepath.Abs(cfg.dbPath)
+	if err != nil {
+		return nil, err
+	}
+	key := stateKey{path}
+	if st, ok := c.Get(key).(*state); ok {
+		if st.limits != cfg.limits {
+			return nil, fmt.Errorf("server blocks using db %s must have the same rate_limit, ip_rate_limit, rollover_hold_down and max_zone_size", cfg.dbPath)
+		}
 		return st, nil
 	}
 
-	db, err := Open(cfg.dbPath)
-	if err != nil {
-		return nil, err
+	zoneStatesMu.Lock()
+	defer zoneStatesMu.Unlock()
+	zs := zoneStates[path]
+	if zs != nil {
+		if file, err := os.Stat(path); err != nil || !os.SameFile(file, zs.file) {
+			zs = nil
+		}
 	}
-	if err := st.load(db); err != nil {
-		db.Close()
-		return nil, err
+	if zs == nil {
+		if zs, err = loadZoneState(path); err != nil {
+			return nil, err
+		}
+		zoneStates[path] = zs
 	}
-	c.OnShutdown(db.Close)
+	zs.refs++
+	st := zs.latest
+	if st == nil || st.limits != cfg.limits {
+		st = newState(zs, cfg.limits)
+		zs.latest = st
+	}
 	c.Set(key, st)
+	c.OnShutdown(func() error { return zs.release(path) })
 	return st, nil
 }
 
-func (st *state) load(db *DB) (err error) {
-	st.db = db
-	if st.store, st.keys, st.contacts, err = db.LoadAll(); err != nil {
-		return err
+// release gives up one instance's use of zs, and closes it after the last.
+// (An instance that fails to start never gets here. That only keeps the db
+// open, which the instance still running needs anyway.)
+func (zs *zoneState) release(path string) error {
+	zoneStatesMu.Lock()
+	defer zoneStatesMu.Unlock()
+	if zs.refs--; zs.refs > 0 {
+		return nil
+	}
+	if zoneStates[path] == zs {
+		delete(zoneStates, path)
+	}
+	return zs.db.Close()
+}
+
+func loadZoneState(path string) (zs *zoneState, err error) {
+	db, err := Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	zs = &zoneState{db: db, versions: NewVersionRegistry(), pending: NewPendingRollovers()}
+	if zs.file, err = os.Stat(path); err != nil {
+		return nil, err
+	}
+	if zs.store, zs.keys, zs.contacts, err = db.LoadAll(); err != nil {
+		return nil, err
 	}
 	versions, err := db.LoadVersions()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for zone, v := range versions {
-		st.versions.Set(zone, v)
+		zs.versions.Set(zone, v)
 	}
 	pending, err := db.LoadPendingRollovers()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for zone, pr := range pending {
-		st.pending.Set(zone, pr)
+		zs.pending.Set(zone, pr)
 	}
-	return nil
+	return zs, nil
 }
 
 type sazuConfig struct {
