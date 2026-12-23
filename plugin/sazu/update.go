@@ -57,7 +57,7 @@ type update struct {
 }
 
 // serveUpdate processes one UPDATE for zone and replies to it. raw is the
-// exact message received, if ServeDNS captured it.
+// exact message received, if the server captured it (CaptureRawRequests).
 func (s *Sazu) serveUpdate(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, zone string, raw []byte, ok bool) (int, error) {
 	u := &update{s: s, ctx: ctx, w: w, r: r, zone: zone, raw: raw, remoteAddr: w.RemoteAddr().String()}
 	v := u.run(ok)

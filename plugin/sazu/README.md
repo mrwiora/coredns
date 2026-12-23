@@ -150,7 +150,7 @@ sazu ZONES... {
 
   A first-contact or key-rollover attempt (the only operations expensive
   enough to be worth this) is additionally required to arrive over a
-  connection-oriented transport — TCP, or HTTPS/HTTP3 — never plain UDP:
+  connection-oriented transport — TCP, TLS, HTTPS, HTTP/3, QUIC or gRPC — never plain UDP:
   a single forged UDP packet can claim any source address with nothing
   to disprove it, which would otherwise let an attacker bypass this
   quota entirely by spoofing a fresh address on every attempt. This
