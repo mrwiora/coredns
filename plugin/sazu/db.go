@@ -4,11 +4,11 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
-	_ "modernc.org/sqlite" // pure-Go driver, registers as "sqlite"
 )
 
 const schema = `
@@ -130,6 +130,9 @@ const maxOpenConns = 8
 // Open creates or opens a SQLite database at path and ensures its schema
 // exists.
 func Open(path string) (*DB, error) {
+	if !sqliteAvailable {
+		return nil, fmt.Errorf("opening %s: SQLite is not available on %s/%s", path, runtime.GOOS, runtime.GOARCH)
+	}
 	// WAL mode lets readers (LoadZoneKeys, the audit trail) proceed
 	// without waiting behind a writer and allows several connections.
 	// Writers for different zones (Sazu.updateLocks serializes only per

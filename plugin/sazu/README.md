@@ -921,6 +921,9 @@ a real-world test isn't mistaken for a production trial run:
   onboarded zone and pinned key, and also the versions and pending
   rollovers that replay protection and the hold-down rest on. The server
   logs a warning; use it for testing only.
+* **No `db` on MIPS.** The SQLite driver (modernc.org/sqlite) does not
+  support `linux/mips` or `linux/mips64le`; builds for those platforms
+  leave it out, and `db PATH` fails at startup there.
 * **Quotas and half-received segmented pushes are never persisted.** They
   start afresh after a restart; `publish-zone` has to be run again.
 * **No ED448.** The specification makes it optional, and the DNS library
