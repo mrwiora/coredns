@@ -162,7 +162,7 @@ func TestExtraUnverifiableRRSIGIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAddZSKPush: %v", err)
 	}
-	var keys []dns.RR
+	keys := make([]dns.RR, 0, len(current)+1)
 	for _, k := range append(current, other) {
 		keys = append(keys, dnskeyRRAt("example.org.", k))
 	}

@@ -84,8 +84,8 @@ func signOneRRset(rrset []dns.RR, dnskeyRR *dns.DNSKEY, signer crypto.Signer, in
 		Algorithm:  dnskeyRR.Algorithm,
 		KeyTag:     dnskeyRR.KeyTag(),
 		SignerName: dnskeyRR.Hdr.Name,
-		Inception:  uint32(inception.Unix()),
-		Expiration: uint32(expiration.Unix()),
+		Inception:  uint32(inception.Unix()),  //nolint:gosec // G115: RFC 4034 §3.1.5 timestamps are serial numbers modulo 2^32
+		Expiration: uint32(expiration.Unix()), //nolint:gosec // G115: RFC 4034 §3.1.5 timestamps are serial numbers modulo 2^32
 	}
 	if err := sig.Sign(signer, rrset); err != nil {
 		h := rrset[0].Header()

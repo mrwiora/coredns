@@ -26,7 +26,7 @@ type rrTypeCase struct {
 	qname func(zone string) string // owner name to query for it
 }
 
-func rrTypeCases(zone string) []rrTypeCase {
+func rrTypeCases(_ string) []rrTypeCase {
 	return []rrTypeCase{
 		{
 			name:  "A",

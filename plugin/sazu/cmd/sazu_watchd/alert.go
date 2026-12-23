@@ -163,7 +163,7 @@ func (n *Notifier) sendEmail(to string, alert Alert) error {
 			subject = fmt.Sprintf("SAZU: %s delegation check recovered", alert.Zone)
 			body += "Chain-of-trust validation is passing again.\n"
 		} else {
-			subject = fmt.Sprintf("SAZU: delegation change detected for %s", alert.Zone)
+			subject = "SAZU: delegation change detected for " + alert.Zone
 			body += fmt.Sprintf("Chain-of-trust validation failed: %v\n", alert.Err)
 		}
 	}

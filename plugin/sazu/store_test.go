@@ -289,14 +289,6 @@ func testNSEC(name, next string, types ...uint16) *dns.NSEC {
 	}
 }
 
-func testRRSIGCoveringNSEC(name string, expiration uint32) *dns.RRSIG {
-	return &dns.RRSIG{
-		Hdr:         dns.RR_Header{Name: name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 3600},
-		TypeCovered: dns.TypeNSEC, Algorithm: 15, KeyTag: 1, SignerName: "example.org.",
-		Expiration: expiration,
-	}
-}
-
 // TestZoneDataInsertNSECReplacesRatherThanAccumulates proves NSEC is
 // treated as a singleton per name -- unlike an ordinary RRset, a second,
 // differently-valued NSEC at the same name (e.g. after the zone's name
@@ -316,4 +308,3 @@ func TestZoneDataInsertNSECReplacesRatherThanAccumulates(t *testing.T) {
 		t.Fatalf("expected the newer NSEC to have replaced the older, got %+v", got[0])
 	}
 }
-

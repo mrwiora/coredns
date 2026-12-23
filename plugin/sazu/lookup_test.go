@@ -1,8 +1,8 @@
 package sazu
 
 import (
-	"crypto/ed25519"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,15 +151,11 @@ func (f *lookupFixture) matchBitmap(t *testing.T, ns []dns.RR, name string) []ui
 }
 
 func hasType(bitmap []uint16, t uint16) bool {
-	for _, b := range bitmap {
-		if b == t {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(bitmap, t)
 }
 
 func forBothChains(t *testing.T, fn func(t *testing.T, f *lookupFixture)) {
+	t.Helper()
 	for _, nsec3 := range []bool{false, true} {
 		name := "NSEC"
 		if nsec3 {
@@ -170,7 +166,7 @@ func forBothChains(t *testing.T, fn func(t *testing.T, f *lookupFixture)) {
 }
 
 func TestLookupPositiveAnswerEchoesEDNSAndDO(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "www.example.org.", dns.TypeA)
 		if resp.Rcode != dns.RcodeSuccess || !resp.Authoritative || len(records[*dns.A](resp.Answer)) != 1 {
 			t.Fatalf("got %v", resp)
@@ -190,7 +186,7 @@ func TestLookupPositiveAnswerEchoesEDNSAndDO(t *testing.T) {
 }
 
 func TestLookupCNAMEIsChased(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "alias.example.org.", dns.TypeA)
 		if len(records[*dns.CNAME](resp.Answer)) != 1 || len(records[*dns.A](resp.Answer)) != 1 {
 			t.Fatalf("expected CNAME then A, got %v", resp.Answer)
@@ -203,7 +199,7 @@ func TestLookupCNAMEIsChased(t *testing.T) {
 }
 
 func TestLookupDNAMESynthesizesCNAME(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "x.y.dn.example.org.", dns.TypeA)
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("rcode = %s", dns.RcodeToString[resp.Rcode])
@@ -220,7 +216,7 @@ func TestLookupDNAMESynthesizesCNAME(t *testing.T) {
 }
 
 func TestLookupWildcard(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "foo.wild.example.org.", dns.TypeA)
 		as := records[*dns.A](resp.Answer)
 		if resp.Rcode != dns.RcodeSuccess || len(as) != 1 || as[0].Hdr.Name != "foo.wild.example.org." {
@@ -247,7 +243,7 @@ func TestLookupWildcard(t *testing.T) {
 }
 
 func TestLookupNXDOMAIN(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "nope.example.org.", dns.TypeA)
 		if resp.Rcode != dns.RcodeNameError || !resp.Authoritative {
 			t.Fatalf("got %v", resp)
@@ -271,7 +267,7 @@ func TestLookupNXDOMAIN(t *testing.T) {
 }
 
 func TestLookupEmptyNonTerminalIsNODATA(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		for _, name := range []string{"deep.example.org.", "b.deep.example.org."} {
 			resp := queryDO(t, f.addr, name, dns.TypeA)
 			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
@@ -290,7 +286,7 @@ func TestLookupEmptyNonTerminalIsNODATA(t *testing.T) {
 }
 
 func TestLookupUnsignedDelegation(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "host.sub.example.org.", dns.TypeA)
 		if resp.Rcode != dns.RcodeSuccess || resp.Authoritative || len(resp.Answer) != 0 {
 			t.Fatalf("expected a referral (RFC 1034 §4.3.2), got %v", resp)
@@ -326,7 +322,7 @@ func TestLookupUnsignedDelegation(t *testing.T) {
 }
 
 func TestLookupSignedDelegation(t *testing.T) {
-	forBothChains(t, func(t *testing.T, f *lookupFixture) {
+	forBothChains(t, func(t *testing.T, f *lookupFixture) { //nolint:thelper // subtest body run by t.Run, not a helper
 		resp := queryDO(t, f.addr, "www.sec.example.org.", dns.TypeA)
 		if resp.Authoritative || len(records[*dns.DS](resp.Ns)) != 1 {
 			t.Fatalf("expected a referral with the DS, got %v", resp)
@@ -359,7 +355,7 @@ func TestLookupDSAnsweredFromParentWhenBothHosted(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	wire, err := SignUpdate(m, childKey, ed25519.PrivateKey(childPriv), now.Add(-time.Minute), now.Add(time.Hour))
+	wire, err := SignUpdate(m, childKey, childPriv, now.Add(-time.Minute), now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +382,8 @@ func TestLookupTruncatesOverUDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rrs []dns.RR
-	for i := 0; i < 60; i++ {
+	rrs := make([]dns.RR, 0, 60)
+	for i := range 60 {
 		rrs = append(rrs, &dns.A{Hdr: dns.RR_Header{Name: "big.example.org.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.IPv4(192, 0, 2, byte(i))})
 	}
 	m, err := BuildFullZonePush("example.org.", testSOA(1), rrs, key, priv, nil)

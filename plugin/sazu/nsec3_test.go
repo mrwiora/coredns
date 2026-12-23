@@ -83,7 +83,7 @@ func TestBuildNSEC3ChainCoversEveryOwnerAndCyclesByHash(t *testing.T) {
 		break
 	}
 	name := start
-	for i := 0; i < len(byOwner); i++ {
+	for range len(byOwner) {
 		if visited[name] {
 			t.Fatalf("chain revisited %s before covering all owners", name)
 		}

@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -437,7 +438,7 @@ func runZoneConvert(args []string) error {
 	for _, rr := range rrs {
 		fmt.Fprintf(&buf, "%s\n", rr.String())
 	}
-	if err := os.WriteFile(*out, []byte(buf.String()), 0o644); err != nil {
+	if err := os.WriteFile(*out, []byte(buf.String()), 0o644); err != nil { //nolint:gosec // G306: a zone file is public data, meant to be read by a name server
 		return err
 	}
 	fmt.Printf("Wrote %d record(s) (SOA included) from %s to %s\n", len(rrs)+1, *in, *out)
@@ -559,6 +560,15 @@ func runPublishZone(args []string) error {
 	}
 	if _, err := hex.DecodeString(*nsec3Salt); *denialOfExistence == "nsec3" && err != nil {
 		return fmt.Errorf("-nsec3-salt must be hex-encoded: %w", err)
+	}
+	if len(*nsec3Salt) > 2*math.MaxUint8 {
+		return fmt.Errorf("-nsec3-salt must be at most %d bytes (RFC 5155 §3.1.5)", math.MaxUint8)
+	}
+	if *nsec3Iterations > math.MaxUint16 {
+		return fmt.Errorf("-nsec3-iterations must be at most %d", math.MaxUint16)
+	}
+	if *previousSerial > math.MaxUint32 {
+		return fmt.Errorf("-previous-serial must be at most %d", uint64(math.MaxUint32))
 	}
 	zskPassphrase, err := readPassphraseFile(*zskPassphraseFile)
 	if err != nil {
@@ -1409,7 +1419,10 @@ func sendOverHTTP(zone string, wire []byte, key *dns.DNSKEY, target string) erro
 func writeRequest(conn net.Conn, network string, wire []byte) error {
 	if network == "tcp" {
 		var lenPrefix [2]byte
-		binary.BigEndian.PutUint16(lenPrefix[:], uint16(len(wire)))
+		if len(wire) > math.MaxUint16 {
+			return fmt.Errorf("request of %d bytes exceeds the 65535-byte TCP message limit", len(wire))
+		}
+		binary.BigEndian.PutUint16(lenPrefix[:], uint16(len(wire))) //nolint:gosec // G115: length checked just above
 		if _, err := conn.Write(lenPrefix[:]); err != nil {
 			return err
 		}

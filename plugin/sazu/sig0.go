@@ -22,8 +22,8 @@ func SignUpdate(m *dns.Msg, signerKey *dns.DNSKEY, priv ed25519.PrivateKey, ince
 			Algorithm:  signerKey.Algorithm,
 			KeyTag:     signerKey.KeyTag(),
 			SignerName: signerKey.Hdr.Name,
-			Inception:  uint32(inception.Unix()),
-			Expiration: uint32(expiration.Unix()),
+			Inception:  uint32(inception.Unix()),  //nolint:gosec // G115: RFC 4034 §3.1.5 timestamps are serial numbers modulo 2^32
+			Expiration: uint32(expiration.Unix()), //nolint:gosec // G115: RFC 4034 §3.1.5 timestamps are serial numbers modulo 2^32
 		},
 	}
 	if m.IsEdns0() == nil {

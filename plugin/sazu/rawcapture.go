@@ -128,8 +128,7 @@ func (c *RawCapture) orderLimit() int {
 func (c *RawCapture) compactOrderLocked() {
 	live := make([]rawKey, 0, len(c.entries))
 	seen := make(map[rawKey]struct{}, len(c.entries))
-	for i := len(c.order) - 1; i >= 0; i-- {
-		k := c.order[i]
+	for _, k := range slices.Backward(c.order) {
 		if _, ok := c.entries[k]; !ok {
 			continue
 		}

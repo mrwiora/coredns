@@ -7,7 +7,7 @@ import (
 
 func TestIPRateLimiterAllowsUpToTheLimitThenRefuses(t *testing.T) {
 	r := NewIPRateLimiter(3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if !r.Allow("203.0.113.1:5000") {
 			t.Fatalf("attempt %d: expected within quota", i)
 		}
@@ -42,7 +42,7 @@ func TestIPRateLimiterTracksAddressesIndependently(t *testing.T) {
 func TestIPRateLimiterCoversManyDistinctZoneNamesFromOneAddress(t *testing.T) {
 	r := NewIPRateLimiter(5)
 	addr := "203.0.113.9:40000"
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if !r.Allow(addr) {
 			t.Fatalf("attempt %d (simulating a distinct candidate zone name): expected within quota", i)
 		}

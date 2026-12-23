@@ -3,6 +3,7 @@ package sazu
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -427,6 +428,9 @@ func setVersion(tx *sql.Tx, zone string, version *uint64) error {
 	if version == nil {
 		return nil
 	}
+	if *version > math.MaxInt64 {
+		return fmt.Errorf("zone version %d does not fit an SQLite INTEGER", *version)
+	}
 	if _, err := tx.Exec(`DELETE FROM pending_rollovers WHERE zone = ?`, normalizeZone(zone)); err != nil {
 		return fmt.Errorf("clearing pending rollover: %w", err)
 	}
@@ -463,16 +467,16 @@ func (db *DB) LoadPendingRollovers() (map[string]PendingRollover, error) {
 	out := make(map[string]PendingRollover)
 	for rows.Next() {
 		var zone, pub string
-		var flags, protocol, algorithm int
-		var at int64
+		var flags, protocol, algorithm, at int64
 		if err := rows.Scan(&zone, &flags, &protocol, &algorithm, &pub, &at); err != nil {
 			return nil, err
 		}
-		out[zone] = PendingRollover{
-			KSK: &dns.DNSKEY{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-				Flags: uint16(flags), Protocol: uint8(protocol), Algorithm: uint8(algorithm), PublicKey: pub},
-			RequestedAt: time.Unix(at, 0),
+		ksk, err := dnskeyFromRow(dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+			flags, protocol, algorithm, pub)
+		if err != nil {
+			return nil, fmt.Errorf("pending rollover for %s: %w", zone, err)
 		}
+		out[zone] = PendingRollover{KSK: ksk, RequestedAt: time.Unix(at, 0)}
 	}
 	return out, rows.Err()
 }
@@ -491,6 +495,9 @@ func (db *DB) LoadVersions() (map[string]uint64, error) {
 		var v int64
 		if err := rows.Scan(&zone, &v); err != nil {
 			return nil, err
+		}
+		if v < 0 {
+			return nil, fmt.Errorf("zone %s has negative version %d", zone, v)
 		}
 		out[zone] = uint64(v)
 	}
@@ -668,18 +675,33 @@ func (db *DB) LoadKey(zone string) (*dns.DNSKEY, bool, error) {
 	switch err := db.sql.QueryRow(`SELECT flags, protocol, algorithm, public_key FROM keys WHERE zone = ? AND role = 'KSK'`, zone).
 		Scan(&flags, &protocol, &algorithm, &publicKey); err {
 	case nil:
-		return &dns.DNSKEY{
-			Hdr:       dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET},
-			Flags:     uint16(flags),
-			Protocol:  uint8(protocol),
-			Algorithm: uint8(algorithm),
-			PublicKey: publicKey,
-		}, true, nil
+		key, err := dnskeyFromRow(dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET},
+			flags, protocol, algorithm, publicKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("KSK for %s: %w", zone, err)
+		}
+		return key, true, nil
 	case sql.ErrNoRows:
 		return nil, false, nil
 	default:
 		return nil, false, err
 	}
+}
+
+// dnskeyFromRow builds a DNSKEY from a stored row's RDATA columns,
+// refusing values that don't fit their wire-format fields rather than
+// silently truncating them into a different key.
+func dnskeyFromRow(hdr dns.RR_Header, flags, protocol, algorithm int64, publicKey string) (*dns.DNSKEY, error) {
+	if flags < 0 || flags > math.MaxUint16 || protocol < 0 || protocol > math.MaxUint8 || algorithm < 0 || algorithm > math.MaxUint8 {
+		return nil, fmt.Errorf("DNSKEY fields out of range (flags %d, protocol %d, algorithm %d)", flags, protocol, algorithm)
+	}
+	return &dns.DNSKEY{
+		Hdr:       hdr,
+		Flags:     uint16(flags),
+		Protocol:  uint8(protocol),
+		Algorithm: uint8(algorithm),
+		PublicKey: publicKey,
+	}, nil
 }
 
 // LoadZoneKeys returns zone's full key set -- its KSK plus every
@@ -702,12 +724,10 @@ func (db *DB) LoadZoneKeys(zone string) (*ZoneKeys, bool, error) {
 		if err := rows.Scan(&keytag, &role, &flags, &protocol, &algorithm, &publicKey, &canAuth); err != nil {
 			return nil, false, err
 		}
-		dnskey := &dns.DNSKEY{
-			Hdr:       dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET},
-			Flags:     uint16(flags),
-			Protocol:  uint8(protocol),
-			Algorithm: uint8(algorithm),
-			PublicKey: publicKey,
+		dnskey, err := dnskeyFromRow(dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET},
+			flags, protocol, algorithm, publicKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("key %d for %s: %w", keytag, zone, err)
 		}
 		switch role {
 		case "KSK":
@@ -793,6 +813,9 @@ func (db *DB) RecentTransactions(zone string, limit int) ([]AuditEntry, error) {
 		}
 		e.At = time.Unix(at, 0)
 		if keyTag.Valid {
+			if keyTag.Int64 < 0 || keyTag.Int64 > math.MaxUint16 {
+				return nil, fmt.Errorf("audit entry %s has out-of-range key tag %d", e.ID, keyTag.Int64)
+			}
 			tag := uint16(keyTag.Int64)
 			e.KeyTag = &tag
 		}

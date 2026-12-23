@@ -31,7 +31,7 @@ func TestUpdateLockForIsStableForTheSameZone(t *testing.T) {
 func TestUpdateLockForSpreadsAcrossStripes(t *testing.T) {
 	s := newTestSazu(".")
 	seen := make(map[*sync.Mutex]bool)
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		seen[s.updateLockFor(fmt.Sprintf("zone-%d.example.", i))] = true
 	}
 	if len(seen) < zoneLockStripes/2 {
@@ -228,7 +228,7 @@ func TestConcurrentUpdatesToSameZoneStillSerializeCorrectly(t *testing.T) {
 	const n = 20
 	var wg sync.WaitGroup
 	rcodes := make([]int, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -261,7 +261,7 @@ func TestConcurrentUpdatesToSameZoneStillSerializeCorrectly(t *testing.T) {
 	if soa := z.SOA(); soa == nil || soa.Serial != uint32(2+n-1) {
 		t.Fatalf("expected the zone to end on the highest serial %d, got %+v", 2+n-1, soa)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		name := fmt.Sprintf("rec%d.example.org.", i)
 		want := 0
 		if i == n-1 {

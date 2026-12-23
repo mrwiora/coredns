@@ -48,7 +48,7 @@ func BuildNSEC3Chain(soa *dns.SOA, adds []dns.RR, opts NSEC3Options) []dns.RR {
 		Hdr:        dns.RR_Header{Name: apex, Rrtype: dns.TypeNSEC3PARAM, Class: dns.ClassINET, Ttl: ttl},
 		Hash:       dns.SHA1,
 		Iterations: opts.Iterations,
-		SaltLength: uint8(len(opts.Salt)) / 2,
+		SaltLength: uint8(len(opts.Salt) / 2), //nolint:gosec // G115: RFC 5155 caps the salt at 255 bytes; sazuctl validates -nsec3-salt
 		Salt:       opts.Salt,
 	}
 
@@ -119,10 +119,7 @@ func BuildNSEC3Chain(soa *dns.SOA, adds []dns.RR, opts NSEC3Options) []dns.RR {
 func NextCloserName(qname, closestEncloser string) string {
 	qLabels := dns.SplitDomainName(dns.Fqdn(qname))
 	ceLabels := len(dns.SplitDomainName(dns.Fqdn(closestEncloser)))
-	keep := ceLabels + 1
-	if keep > len(qLabels) {
-		keep = len(qLabels)
-	}
+	keep := min(ceLabels+1, len(qLabels))
 	return dns.Fqdn(strings.Join(qLabels[len(qLabels)-keep:], "."))
 }
 

@@ -19,7 +19,7 @@ func TestIPRateLimiterSweepsStaleAddressesOutOfMemory(t *testing.T) {
 	r.now = func() time.Time { return now }
 
 	const distinctAddresses = 500
-	for i := 0; i < distinctAddresses; i++ {
+	for i := range distinctAddresses {
 		// Vary two octets so every i really is a distinct IP address
 		// (sourceIP strips the port, so varying only the port would
 		// collapse them all onto one address).
@@ -60,7 +60,7 @@ func TestRateLimiterSweepsStaleZoneNamesOutOfMemory(t *testing.T) {
 	r.now = func() time.Time { return now }
 
 	const distinctZones = 500
-	for i := 0; i < distinctZones; i++ {
+	for i := range distinctZones {
 		zone := fmt.Sprintf("zone-%d.example.", i)
 		if !r.Allow(zone, true) {
 			t.Fatalf("attempt %d: expected within quota (each zone is distinct)", i)

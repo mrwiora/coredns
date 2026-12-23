@@ -173,7 +173,7 @@ func (v *Validator) VerifyChainOfTrust(zone string, candidateKey *dns.DNSKEY) er
 	if err != nil {
 		if errors.Is(err, errNoDSRecords) {
 			log.Debugf("chain-of-trust for %s: no DS published yet", zone)
-			return &ChainError{Op: "no-ds-published", Msg: fmt.Sprintf("no DS record published yet for %s", zone)}
+			return &ChainError{Op: "no-ds-published", Msg: "no DS record published yet for " + zone}
 		}
 		log.Debugf("chain-of-trust for %s: final DS fetch failed: %v", zone, err)
 		return err

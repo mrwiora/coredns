@@ -594,7 +594,7 @@ func splitNSECAndRRSIGs(t *testing.T, rrs []dns.RR) ([]*dns.NSEC, map[string]*dn
 
 // onboardExampleOrg onboards example.org. with SOA serial 1 and a single
 // www A record, and returns the onboarded key.
-func onboardExampleOrg(t *testing.T, addr string, s *Sazu) *dns.DNSKEY {
+func onboardExampleOrg(t *testing.T, addr string, _ *Sazu) *dns.DNSKEY {
 	t.Helper()
 	key, priv, err := GenerateEd25519Key("example.org.", true)
 	if err != nil {

@@ -58,7 +58,7 @@ type zoneView struct {
 
 func (v *zoneView) answer(qname string, qtype uint16) Answer {
 	res := Answer{Rcode: dns.RcodeSuccess, Authoritative: true}
-	for hop := 0; hop < maxChase; hop++ {
+	for range maxChase {
 		if !dns.IsSubDomain(v.z.Origin, qname) {
 			return res // chased out of the zone: the answer so far is complete
 		}
@@ -66,7 +66,7 @@ func (v *zoneView) answer(qname string, qtype uint16) Answer {
 		// Zone cut between the apex and qname: a referral (RFC 1034
 		// §4.3.2 step 3b), except that the DS RRset at a cut belongs to
 		// this (the parent) zone and is answered here (RFC 4035 §3.1.4.1).
-		if cut := v.cut(qname); cut != "" && !(qname == cut && qtype == dns.TypeDS) {
+		if cut := v.cut(qname); cut != "" && (qname != cut || qtype != dns.TypeDS) {
 			v.referral(&res, cut)
 			return res
 		}
@@ -151,10 +151,7 @@ func (v *zoneView) negative(res *Answer) {
 	if v.z.soa == nil {
 		return
 	}
-	ttl := v.z.soa.Hdr.Ttl
-	if v.z.soa.Minttl < ttl {
-		ttl = v.z.soa.Minttl
-	}
+	ttl := min(v.z.soa.Minttl, v.z.soa.Hdr.Ttl)
 	soa := dns.Copy(v.z.soa)
 	soa.Header().Ttl = ttl
 	res.Ns = append(res.Ns, soa)

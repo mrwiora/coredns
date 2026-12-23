@@ -232,7 +232,7 @@ func resolveSerial(s string) (uint32, error) {
 // needs an explicit soa.serial to get a strictly increasing value; see
 // resolveSerial's own doc comment.
 func dateSerial(t time.Time) uint32 {
-	return uint32(t.Year())*1000000 + uint32(t.Month())*10000 + uint32(t.Day())*100
+	return uint32(t.Year())*1000000 + uint32(t.Month())*10000 + uint32(t.Day())*100 //nolint:gosec // G115: calendar fields are small and positive
 }
 
 func orDefault(v, def uint32) uint32 {

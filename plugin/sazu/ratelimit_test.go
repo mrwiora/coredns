@@ -7,7 +7,7 @@ import (
 
 func TestRateLimiterAllowsUpToTheLimitThenRefuses(t *testing.T) {
 	r := NewRateLimiter(2, 3)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if !r.Allow("example.org.", true) {
 			t.Fatalf("full push %d: expected within quota", i)
 		}

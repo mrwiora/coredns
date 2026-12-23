@@ -351,12 +351,12 @@ func (s *Sazu) serveUpdate(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		// publish-zone push only ever verifies against the ZSK, so this
 		// loop's second iteration is the common case, not a fallback.
 		for _, auth := range zk.Authenticators() {
-			if err := VerifySIG0(raw, auth.DNSKEY); err == nil {
+			err := VerifySIG0(raw, auth.DNSKEY)
+			if err == nil {
 				candidate, candidateRole, sigErr = auth.DNSKEY, auth.Role, nil
 				break
-			} else {
-				sigErr = err
 			}
+			sigErr = err
 		}
 		if candidate == nil {
 			// §8.2 KSK rollover: none of today's authenticators signed
@@ -1271,7 +1271,7 @@ func writeMsg(w dns.ResponseWriter, m *dns.Msg) (int, error) {
 }
 
 // The SAZU status codes (§10), reported in an RFC 8914 Extended DNS
-// Error (see replyWithStatus and edeCodes).
+// Error (see replyWithStatusDetail and edeCodes).
 
 // statusErrNoDSPublished: the parent publishes no DS for the zone, so a
 // first-contact or rollover key can't be anchored yet.
@@ -1402,16 +1402,11 @@ func ResponseStatus(m *dns.Msg) (status, detail string, ok bool) {
 	return "", "", false
 }
 
-// replyWithStatus replies to r with rcode. When the request carried
+// replyWithStatusDetail replies to r with rcode. When the request carried
 // EDNS(0), the reply does too (RFC 6891 §7), and a non-empty status is
 // reported as an RFC 8914 Extended DNS Error: INFO-CODE from edeCodes,
-// the status code as EXTRA-TEXT.
-func replyWithStatus(w dns.ResponseWriter, r *dns.Msg, rcode int, status string) (int, error) {
-	return replyWithStatusDetail(w, r, rcode, status, "")
-}
-
-// replyWithStatusDetail is replyWithStatus with an optional human-readable
-// detail, appended to the EXTRA-TEXT as "STATUS: detail".
+// the status code as EXTRA-TEXT, with an optional human-readable detail
+// appended as "STATUS: detail".
 func replyWithStatusDetail(w dns.ResponseWriter, r *dns.Msg, rcode int, status, detail string) (int, error) {
 	m := new(dns.Msg)
 	m.SetReply(r)

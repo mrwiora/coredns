@@ -38,7 +38,7 @@ func TestNotifierSendWebhookPostsExpectedPayload(t *testing.T) {
 }
 
 func TestNotifierSendWebhookReportsNonOKStatus(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
@@ -133,7 +133,7 @@ func TestNotifierSendUnknownSchemeReportsError(t *testing.T) {
 }
 
 func TestNotifierSendDispatchesToMultipleAddressesIndependently(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()

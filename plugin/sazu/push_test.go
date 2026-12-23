@@ -143,7 +143,7 @@ func TestBuildFullZonePushShapesPrerequisiteAndUpdateSections(t *testing.T) {
 	}
 	visited := map[string]bool{}
 	name := strings.ToLower(nsecs[0].Hdr.Name)
-	for i := 0; i < len(nsecs); i++ {
+	for range nsecs {
 		if visited[name] {
 			t.Fatalf("NSEC chain revisited %s before covering all %d owners", name, len(nsecs))
 		}

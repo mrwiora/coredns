@@ -148,7 +148,7 @@ func TestCheckOnceStaysSilentAcrossRepeatedIdenticalOutcomes(t *testing.T) {
 	if _, err := checkOnce(db, v, fakeDNSKEYFetcher{}, state); err != nil {
 		t.Fatalf("first checkOnce: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		alerts, err := checkOnce(db, v, fakeDNSKEYFetcher{}, state)
 		if err != nil {
 			t.Fatalf("checkOnce %d: %v", i, err)
@@ -284,7 +284,7 @@ func TestCheckOnceZSKPresenceStaysSilentAcrossRepeatedIdenticalOutcomes(t *testi
 	if _, err := checkOnce(db, fakeValidator{}, f, state); err != nil {
 		t.Fatalf("first checkOnce: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		alerts, err := checkOnce(db, fakeValidator{}, f, state)
 		if err != nil {
 			t.Fatalf("checkOnce %d: %v", i, err)
@@ -500,7 +500,7 @@ func TestCheckOnceTreatsUnreachableParentAsInconclusive(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.err = map[string]error{"example.org.": &sazu.ChainError{Op: "query", Msg: "timeout"}}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		alerts, err := checkOnce(db, v, fakeDNSKEYFetcher{}, state)
 		if err != nil || len(alerts) != 0 {
 			t.Fatalf("pass %d: expected no alert for an unreachable parent, got %+v (%v)", i, alerts, err)

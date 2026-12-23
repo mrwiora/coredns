@@ -26,7 +26,7 @@ func TestCanonicalCompareMatchesRFC4034Example(t *testing.T) {
 		"z.example.",
 		"*.z.example.",
 	}
-	for i := 0; i < len(inOrder)-1; i++ {
+	for i := range len(inOrder) - 1 {
 		if CanonicalCompare(inOrder[i], inOrder[i+1]) >= 0 {
 			t.Fatalf("expected %q < %q, CanonicalCompare returned %d", inOrder[i], inOrder[i+1], CanonicalCompare(inOrder[i], inOrder[i+1]))
 		}
@@ -110,7 +110,7 @@ func TestBuildNSECChainCoversEveryOwnerAndCycles(t *testing.T) {
 
 	visited := map[string]bool{}
 	name := chain[0].Header().Name
-	for i := 0; i < len(chain); i++ {
+	for range chain {
 		if visited[name] {
 			t.Fatalf("chain revisited %s before covering all owners", name)
 		}

@@ -1,6 +1,7 @@
 package sazu
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -123,6 +124,6 @@ func sortedTypes(types map[uint16]bool) []uint16 {
 	for t := range types {
 		out = append(out, t)
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a] < out[b] })
+	slices.Sort(out)
 	return out
 }

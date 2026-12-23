@@ -95,8 +95,9 @@ func (p *PendingRollovers) Clear(zone string) {
 // RRSIG from a key not allowed to sign the RRset, and there's nothing
 // to gain from telling the two failures apart).
 func stripKSKCoSignature(ops []dns.RR, zone string, oldKSK *dns.DNSKEY) (rest []dns.RR, coSigned bool) {
-	var keys []dns.RR
-	for _, k := range addedDNSKEYs(ops, zone) {
+	added := addedDNSKEYs(ops, zone)
+	keys := make([]dns.RR, 0, len(added))
+	for _, k := range added {
 		keys = append(keys, k)
 	}
 	rest = make([]dns.RR, 0, len(ops))
