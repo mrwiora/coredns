@@ -65,31 +65,33 @@ func startTestServer(t *testing.T) string {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// Binding UDP first (to learn an available ephemeral port) and then
-	// TCP to that exact same port has an inherent, if narrow, TOCTOU
-	// race: under load, something else on the machine can grab that TCP
-	// port in the gap between the two calls. A handful of retries with a
-	// fresh UDP port each time makes that vanishingly unlikely to affect
-	// a real test run, at negligible cost on the far more common
-	// immediate-success path.
+	// Binding TCP first (to learn an available ephemeral port) and then
+	// UDP to that exact same port. TCP goes first because Windows
+	// reserves blocks of TCP ports (excluded port ranges) that its UDP
+	// ephemeral allocator happily hands out, so the other order can fail
+	// on every retry. The gap between the two calls is still an inherent,
+	// if narrow, TOCTOU race: under load, something else on the machine
+	// can grab that UDP port. Retrying with a fresh TCP port each time
+	// makes that vanishingly unlikely to affect a real test run, at
+	// negligible cost on the far more common immediate-success path.
 	var pc net.PacketConn
 	var l net.Listener
 	for attempt := 0; ; attempt++ {
-		pc, err = net.ListenPacket("udp", "127.0.0.1:0")
+		l, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("ListenPacket: %v", err)
+			t.Fatalf("Listen: %v", err)
 		}
-		_, port, serr := net.SplitHostPort(pc.LocalAddr().String())
+		_, port, serr := net.SplitHostPort(l.Addr().String())
 		if serr != nil {
 			t.Fatalf("SplitHostPort: %v", serr)
 		}
-		l, err = net.Listen("tcp", "127.0.0.1:"+port)
+		pc, err = net.ListenPacket("udp", "127.0.0.1:"+port)
 		if err == nil {
 			break
 		}
-		pc.Close()
-		if attempt >= 4 {
-			t.Fatalf("Listen (after %d attempts): %v", attempt+1, err)
+		l.Close()
+		if attempt >= 19 {
+			t.Fatalf("ListenPacket (after %d attempts): %v", attempt+1, err)
 		}
 	}
 	t.Cleanup(func() { pc.Close() })

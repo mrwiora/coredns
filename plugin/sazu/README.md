@@ -59,6 +59,186 @@ it has to be pieced back together from the sections above.
 - **Content-signature verification is mandatory, unconditionally, with no way to turn it off.** Every pushed RRset must carry a covering RRSIG that actually verifies, or the push is rejected (`REFUSED` / `ERR_SIG_INVALID`) before anything is applied. There is no "trust SIG(0) alone" mode — SIG(0) proves who sent a push, never that the content itself would validate for a real resolver.
 - **`insecure_skip_chain_validation`** is the one remaining opt-in toggle anywhere in this plugin, and it's exactly what its name says: disables the §7.2 DS cross-check at first contact, for local testing only where there's no real parent zone to check against. **Never set this in production** — see [Syntax](#syntax) below. Nothing else in this plugin is optional in a way that weakens what gets verified.
 
+## Syntax
+
+```
+sazu ZONES... {
+    insecure_skip_chain_validation
+    db PATH
+    rate_limit FULL_PER_DAY KEY_MANAGEMENT_PER_DAY
+    ip_rate_limit UPDATES_PER_MINUTE
+    max_sig0_lifetime DURATION
+    trust_anchor FILE
+    rollover_hold_down DURATION
+}
+```
+
+* **ZONES** the *scope* this instance accepts SAZU pushes and queries
+  for — not a fixed list of pre-declared domains. Use `.` to accept
+  onboarding any domain at all, with no Corefile edit or server restart
+  needed per new customer domain: which specific zones actually exist is
+  entirely driven by what's been onboarded at runtime (in `Store`, and in
+  the `db` file if configured), not by this list. Use a narrower zone
+  (e.g. `customers.example.`) to restrict onboarding to subdomains
+  delegated under one umbrella zone instead. If empty, the zones from the
+  server block are used. A query or push for a name within scope but never
+  onboarded falls through to whatever plugin comes after `sazu` in the
+  Corefile, so a broad `.` scope doesn't swallow every other domain/plugin
+  on the same server; if nothing comes after it, a query is answered
+  REFUSED (the convention `plugin/auto` follows), and an UPDATE for a zone
+  outside the scope NOTAUTH (RFC 2136 §3.1.1).
+* `insecure_skip_chain_validation` disables the §7.2 chain-of-trust
+  cross-check at first contact. **For local testing only** — see
+  [`docs/SAZU-DEV.md`](docs/SAZU-DEV.md). Never set this in
+  production: with it set, *any* self-signed key claiming *any* zone name is
+  accepted on first contact, which is exactly the spoofable behavior the
+  cross-check exists to prevent.
+* `db PATH` persists every onboarded zone and pinned key to a SQLite
+  database at PATH (created if it doesn't exist), so a restart doesn't
+  forget them. **Omit this and everything is purely in-memory** — lost on
+  every restart, which is fine for a quick one-off test but not for
+  anything you want to survive a redeploy. PATH is an ordinary filesystem
+  path, absolute or relative to wherever `coredns` is run from — the
+  parent directory must already exist (the database *file* itself is
+  created automatically, the directory is not):
+
+  ```
+  sazu . {
+      db /var/lib/sazu/sazu.db
+  }
+  ```
+
+  This is what every example elsewhere in this README that says "for a
+  quick one-off test" or similar is deliberately omitting — add this one
+  line to any of those Corefiles to make onboarding survive a restart.
+  `sazu-watchd` (above) reads this exact same file, so persistence is
+  also what lets it monitor zones independently of whichever CoreDNS
+  process wrote them.
+* `rate_limit FULL_PER_DAY KEY_MANAGEMENT_PER_DAY` overrides §11.2's per-zone
+  push quotas, each enforced over a rolling 24h window: FULL_PER_DAY for a
+  push that actually changes zone content (`publish-zone` — always a
+  complete replacement; see [`docs/SAZU-DIFFUPDATES.md`](docs/SAZU-DIFFUPDATES.md)
+  for why there's no smaller alternative) and
+  KEY_MANAGEMENT_PER_DAY for a push that only changes key state
+  (`publish-trust`, `add-zsk`, `retire-zsk`, `rotate-key`), which costs
+  this server far less to process, tracked independently.
+  Defaults to `5 50` if omitted. An exceeded quota is refused with the
+  `ERR_QUOTA_EXCEEDED` diagnostic. Not persisted across a restart.
+* `ip_rate_limit UPDATES_PER_MINUTE` overrides §11.2's global, per-source-IP
+  flood/scan throttle: a rolling 1-minute cap on UPDATE attempts from one
+  address, independent of the per-zone quota above and of which zone
+  name(s) it targets — closing the gap a per-zone-only quota leaves open
+  against an attacker probing many different candidate zone names (each
+  gets its own fresh, unused per-zone quota). Defaults to `30` if
+  omitted. IPv6 sources are counted per /64, since one client normally
+  holds a whole /64. Checked before anything else in a push, including SIG(0)
+  verification, since it bounds raw attempt volume, not just
+  successfully authenticated attempts. An exceeded limit is refused with
+  the `ERR_RATE_LIMITED` diagnostic. Not persisted across a restart.
+
+  A first-contact or key-rollover attempt (the only operations expensive
+  enough to be worth this) is additionally required to arrive over a
+  connection-oriented transport — TCP, or HTTPS/HTTP3 — never plain UDP:
+  a single forged UDP packet can claim any source address with nothing
+  to disprove it, which would otherwise let an attacker bypass this
+  quota entirely by spoofing a fresh address on every attempt. This
+  never affects a real push in practice — a real signed push routinely
+  exceeds a single UDP datagram's worth of content already (`sazuctl`
+  already sends anything that large over TCP automatically, see
+  `-target` above) — or an ordinary push to an already-pinned zone, which
+  never triggers
+  the chain-of-trust walk this protects. Refused with the
+  `ERR_TRANSPORT_NOT_ALLOWED` diagnostic.
+
+* `max_sig0_lifetime DURATION` caps how long a SIG(0) signature may be
+  valid (expiration − inception, a Go duration such as `1h5m`). Default
+  `1h5m`; a longer window is refused with `REFUSED` and
+  `ERR_SIG0_LIFETIME_TOO_LONG`.
+* `trust_anchor FILE` replaces the built-in root trust anchors with those
+  in FILE: either IANA's `root-anchors.xml` (RFC 7958, using the digests
+  valid now), or DS and/or DNSKEY records for `.` in zone-file format —
+  e.g. the `root.key` that `unbound-anchor` keeps current per RFC 5011. The
+  built-in list (root KSK-2017 and KSK-2024) is only as current as the
+  build; with a stale anchor, onboarding and KSK rollover fail for every
+  zone at once after a root key rollover, so point this at a maintained
+  file for anything long-lived. A file that can't be loaded fails
+  startup rather than falling back.
+
+* `rollover_hold_down DURATION` — how long a KSK rollover that isn't
+  co-signed by the current KSK waits before it can complete (see
+  [Key rollover](#key-rollover)). Default `72h`; `0s` disables the
+  hold-down.
+
+### Status codes
+
+Every refusal carries a SAZU status code (e.g. `ERR_NO_DS_PUBLISHED`,
+specification §10) as an RFC 8914 Extended DNS Error when the request
+carries EDNS(0) — `sazuctl` always sends it. The EXTRA-TEXT is the code,
+followed by `: ` and a detail where there is one (the failing RRset, a
+pending rollover's earliest completion time); INFO-CODE is 18
+(Prohibited) for policy refusals, 1/2 for a weak key algorithm or DS
+digest, 6 (DNSSEC Bogus) for a signature that doesn't verify, 7
+(Signature Expired), and 0 otherwise. RCODEs follow RFC 2136 and RFC
+3007: FORMERR and NOTZONE for a malformed update (RFC 2136 §3.2.1,
+§3.4.1.3), NXRRSET for a stale version prerequisite, REFUSED for
+anything unauthorized or refused by policy.
+
+### Serving
+
+Queries are answered from the stored, pre-signed content as an
+authoritative server does, following RFC 1034 §4.3.2: exact matches,
+CNAME chains, DNAME (RFC 6672), wildcards (RFC 4592), empty
+non-terminals, and referrals at zone cuts with glue (RFC 9471) and the DS
+RRset (or proof of its absence). Negative answers carry the SOA with the
+negative-caching TTL (RFC 2308). With the DO bit (RFC 3225) the RRSIGs
+and the NSEC or NSEC3 records proving NXDOMAIN, NODATA, a wildcard
+expansion or an unsigned delegation are included (RFC 4035 §3.1, RFC 5155
+§7.2) — all as pushed by the zone owner; the server never signs. EDNS(0)
+is echoed and responses are truncated to the client's size (RFC 6891);
+ANY over UDP returns a single RRset (RFC 8482). When both a zone and its
+parent are hosted, DS at the cut is answered from the parent.
+
+`sazuctl` produces what this needs: delegation NS and glue are left
+unsigned and out of the denial chain (RFC 4035 §2.2), NSEC3 chains
+include empty non-terminals and honour Opt-Out (RFC 5155 §7.1), and
+denial records use the RFC 9077 TTL. The server refuses a content push
+that breaks RFC 2181 §5.2/§10.1 or RFC 6672 §2.4
+(`ERR_INVALID_ZONE_CONTENT`).
+
+### Replay protection
+
+A signed UPDATE stays cryptographically valid until its SIG(0) expires.
+What keeps a captured one from ever being applied again are two
+per-zone counters that are part of the zone's own state — no clocks, no
+per-message history:
+
+* **Content pushes** must raise the SOA serial (RFC 1982); otherwise
+  `ERR_STALE_SERIAL`. An older push, replayed or held back and delivered
+  late, can never land over a newer one.
+* **Control changes** — onboarding, a KSK rollover, `add-zsk`/`retire-zsk`,
+  `contact`, `decommission-zone` — must carry the zone's current
+  **version** as an RFC 2136 prerequisite (a TXT record at
+  `_sazu-version.<zone>` in the prerequisite section), and each accepted
+  one increments it. A message names exactly one version, so it applies
+  at most once, and two changes signed for the same version can't both
+  apply. Missing: `ERR_VERSION_REQUIRED`; not current: `NXRRSET` with
+  `ERR_STALE_VERSION` (re-read and re-sign). A zone's first content push
+  has no serial yet, so it needs the version too.
+
+The server publishes the version (unsigned) as `TXT _sazu-version.<zone>`
+— `0` for a zone it has never seen — and `sazuctl` reads it from
+`-target` automatically. To sign a control change offline (e.g. on the
+KSK's air-gapped host), pass `-zone-version N` instead. Routine content
+pushes never change the version, so a change prepared offline stays
+valid across them. The version is persisted with the update that
+changes it and survives decommission (which increments it), so neither
+a restart nor a re-onboarding lets an old message apply. It is one
+number per zone, so any future replica of a zone can carry it along
+with the zone itself.
+
+Independently, a SIG(0) valid for longer than `max_sig0_lifetime` is
+refused.
+
 ## Examples
 
 Building the server and client, then onboarding a zone locally, verifying
@@ -677,186 +857,6 @@ Not sure which key you actually want to rotate? `sazuctl rotate-key
 you exactly which flags to add for whichever you pick (`-role zsk`
 registers a replacement and retires the old one in one command; `-role
 ksk` performs the rollover above).
-
-## Syntax
-
-```
-sazu ZONES... {
-    insecure_skip_chain_validation
-    db PATH
-    rate_limit FULL_PER_DAY KEY_MANAGEMENT_PER_DAY
-    ip_rate_limit UPDATES_PER_MINUTE
-    max_sig0_lifetime DURATION
-    trust_anchor FILE
-    rollover_hold_down DURATION
-}
-```
-
-* **ZONES** the *scope* this instance accepts SAZU pushes and queries
-  for — not a fixed list of pre-declared domains. Use `.` to accept
-  onboarding any domain at all, with no Corefile edit or server restart
-  needed per new customer domain: which specific zones actually exist is
-  entirely driven by what's been onboarded at runtime (in `Store`, and in
-  the `db` file if configured), not by this list. Use a narrower zone
-  (e.g. `customers.example.`) to restrict onboarding to subdomains
-  delegated under one umbrella zone instead. If empty, the zones from the
-  server block are used. A query or push for a name within scope but never
-  onboarded falls through to whatever plugin comes after `sazu` in the
-  Corefile, so a broad `.` scope doesn't swallow every other domain/plugin
-  on the same server; if nothing comes after it, a query is answered
-  REFUSED (the convention `plugin/auto` follows), and an UPDATE for a zone
-  outside the scope NOTAUTH (RFC 2136 §3.1.1).
-* `insecure_skip_chain_validation` disables the §7.2 chain-of-trust
-  cross-check at first contact. **For local testing only** — see
-  [`docs/SAZU-DEV.md`](docs/SAZU-DEV.md). Never set this in
-  production: with it set, *any* self-signed key claiming *any* zone name is
-  accepted on first contact, which is exactly the spoofable behavior the
-  cross-check exists to prevent.
-* `db PATH` persists every onboarded zone and pinned key to a SQLite
-  database at PATH (created if it doesn't exist), so a restart doesn't
-  forget them. **Omit this and everything is purely in-memory** — lost on
-  every restart, which is fine for a quick one-off test but not for
-  anything you want to survive a redeploy. PATH is an ordinary filesystem
-  path, absolute or relative to wherever `coredns` is run from — the
-  parent directory must already exist (the database *file* itself is
-  created automatically, the directory is not):
-
-  ```
-  sazu . {
-      db /var/lib/sazu/sazu.db
-  }
-  ```
-
-  This is what every example elsewhere in this README that says "for a
-  quick one-off test" or similar is deliberately omitting — add this one
-  line to any of those Corefiles to make onboarding survive a restart.
-  `sazu-watchd` (above) reads this exact same file, so persistence is
-  also what lets it monitor zones independently of whichever CoreDNS
-  process wrote them.
-* `rate_limit FULL_PER_DAY KEY_MANAGEMENT_PER_DAY` overrides §11.2's per-zone
-  push quotas, each enforced over a rolling 24h window: FULL_PER_DAY for a
-  push that actually changes zone content (`publish-zone` — always a
-  complete replacement; see [`docs/SAZU-DIFFUPDATES.md`](docs/SAZU-DIFFUPDATES.md)
-  for why there's no smaller alternative) and
-  KEY_MANAGEMENT_PER_DAY for a push that only changes key state
-  (`publish-trust`, `add-zsk`, `retire-zsk`, `rotate-key`), which costs
-  this server far less to process, tracked independently.
-  Defaults to `5 50` if omitted. An exceeded quota is refused with the
-  `ERR_QUOTA_EXCEEDED` diagnostic. Not persisted across a restart.
-* `ip_rate_limit UPDATES_PER_MINUTE` overrides §11.2's global, per-source-IP
-  flood/scan throttle: a rolling 1-minute cap on UPDATE attempts from one
-  address, independent of the per-zone quota above and of which zone
-  name(s) it targets — closing the gap a per-zone-only quota leaves open
-  against an attacker probing many different candidate zone names (each
-  gets its own fresh, unused per-zone quota). Defaults to `30` if
-  omitted. IPv6 sources are counted per /64, since one client normally
-  holds a whole /64. Checked before anything else in a push, including SIG(0)
-  verification, since it bounds raw attempt volume, not just
-  successfully authenticated attempts. An exceeded limit is refused with
-  the `ERR_RATE_LIMITED` diagnostic. Not persisted across a restart.
-
-  A first-contact or key-rollover attempt (the only operations expensive
-  enough to be worth this) is additionally required to arrive over a
-  connection-oriented transport — TCP, or HTTPS/HTTP3 — never plain UDP:
-  a single forged UDP packet can claim any source address with nothing
-  to disprove it, which would otherwise let an attacker bypass this
-  quota entirely by spoofing a fresh address on every attempt. This
-  never affects a real push in practice — a real signed push routinely
-  exceeds a single UDP datagram's worth of content already (`sazuctl`
-  already sends anything that large over TCP automatically, see
-  `-target` above) — or an ordinary push to an already-pinned zone, which
-  never triggers
-  the chain-of-trust walk this protects. Refused with the
-  `ERR_TRANSPORT_NOT_ALLOWED` diagnostic.
-
-* `max_sig0_lifetime DURATION` caps how long a SIG(0) signature may be
-  valid (expiration − inception, a Go duration such as `1h5m`). Default
-  `1h5m`; a longer window is refused with `REFUSED` and
-  `ERR_SIG0_LIFETIME_TOO_LONG`.
-* `trust_anchor FILE` replaces the built-in root trust anchors with those
-  in FILE: either IANA's `root-anchors.xml` (RFC 7958, using the digests
-  valid now), or DS and/or DNSKEY records for `.` in zone-file format —
-  e.g. the `root.key` that `unbound-anchor` keeps current per RFC 5011. The
-  built-in list (root KSK-2017 and KSK-2024) is only as current as the
-  build; with a stale anchor, onboarding and KSK rollover fail for every
-  zone at once after a root key rollover, so point this at a maintained
-  file for anything long-lived. A file that can't be loaded fails
-  startup rather than falling back.
-
-* `rollover_hold_down DURATION` — how long a KSK rollover that isn't
-  co-signed by the current KSK waits before it can complete (see
-  [Key rollover](#key-rollover)). Default `72h`; `0s` disables the
-  hold-down.
-
-### Status codes
-
-Every refusal carries a SAZU status code (e.g. `ERR_NO_DS_PUBLISHED`,
-specification §10) as an RFC 8914 Extended DNS Error when the request
-carries EDNS(0) — `sazuctl` always sends it. The EXTRA-TEXT is the code,
-followed by `: ` and a detail where there is one (the failing RRset, a
-pending rollover's earliest completion time); INFO-CODE is 18
-(Prohibited) for policy refusals, 1/2 for a weak key algorithm or DS
-digest, 6 (DNSSEC Bogus) for a signature that doesn't verify, 7
-(Signature Expired), and 0 otherwise. RCODEs follow RFC 2136 and RFC
-3007: FORMERR and NOTZONE for a malformed update (RFC 2136 §3.2.1,
-§3.4.1.3), NXRRSET for a stale version prerequisite, REFUSED for
-anything unauthorized or refused by policy.
-
-### Serving
-
-Queries are answered from the stored, pre-signed content as an
-authoritative server does, following RFC 1034 §4.3.2: exact matches,
-CNAME chains, DNAME (RFC 6672), wildcards (RFC 4592), empty
-non-terminals, and referrals at zone cuts with glue (RFC 9471) and the DS
-RRset (or proof of its absence). Negative answers carry the SOA with the
-negative-caching TTL (RFC 2308). With the DO bit (RFC 3225) the RRSIGs
-and the NSEC or NSEC3 records proving NXDOMAIN, NODATA, a wildcard
-expansion or an unsigned delegation are included (RFC 4035 §3.1, RFC 5155
-§7.2) — all as pushed by the zone owner; the server never signs. EDNS(0)
-is echoed and responses are truncated to the client's size (RFC 6891);
-ANY over UDP returns a single RRset (RFC 8482). When both a zone and its
-parent are hosted, DS at the cut is answered from the parent.
-
-`sazuctl` produces what this needs: delegation NS and glue are left
-unsigned and out of the denial chain (RFC 4035 §2.2), NSEC3 chains
-include empty non-terminals and honour Opt-Out (RFC 5155 §7.1), and
-denial records use the RFC 9077 TTL. The server refuses a content push
-that breaks RFC 2181 §5.2/§10.1 or RFC 6672 §2.4
-(`ERR_INVALID_ZONE_CONTENT`).
-
-### Replay protection
-
-A signed UPDATE stays cryptographically valid until its SIG(0) expires.
-What keeps a captured one from ever being applied again are two
-per-zone counters that are part of the zone's own state — no clocks, no
-per-message history:
-
-* **Content pushes** must raise the SOA serial (RFC 1982); otherwise
-  `ERR_STALE_SERIAL`. An older push, replayed or held back and delivered
-  late, can never land over a newer one.
-* **Control changes** — onboarding, a KSK rollover, `add-zsk`/`retire-zsk`,
-  `contact`, `decommission-zone` — must carry the zone's current
-  **version** as an RFC 2136 prerequisite (a TXT record at
-  `_sazu-version.<zone>` in the prerequisite section), and each accepted
-  one increments it. A message names exactly one version, so it applies
-  at most once, and two changes signed for the same version can't both
-  apply. Missing: `ERR_VERSION_REQUIRED`; not current: `NXRRSET` with
-  `ERR_STALE_VERSION` (re-read and re-sign). A zone's first content push
-  has no serial yet, so it needs the version too.
-
-The server publishes the version (unsigned) as `TXT _sazu-version.<zone>`
-— `0` for a zone it has never seen — and `sazuctl` reads it from
-`-target` automatically. To sign a control change offline (e.g. on the
-KSK's air-gapped host), pass `-zone-version N` instead. Routine content
-pushes never change the version, so a change prepared offline stays
-valid across them. The version is persisted with the update that
-changes it and survives decommission (which increments it), so neither
-a restart nor a re-onboarding lets an old message apply. It is one
-number per zone, so any future replica of a zone can carry it along
-with the zone itself.
-
-Independently, a SIG(0) valid for longer than `max_sig0_lifetime` is
-refused.
 
 ## Known limitations
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/coredns/caddy"
+	"github.com/coredns/coredns/core/dnsserver"
 )
 
 func TestParseSazu(t *testing.T) {
@@ -200,6 +201,17 @@ func TestSetupWiresPluginAndOptionalDB(t *testing.T) {
 	if err := setup(c); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
+	plugins := dnsserver.GetConfig(c).Plugin
+	if len(plugins) != 1 {
+		t.Fatalf("expected 1 plugin registered, got %d", len(plugins))
+	}
+	s, ok := plugins[0](nil).(*Sazu)
+	if !ok || s.DB == nil {
+		t.Fatalf("expected a *Sazu with its DB open, got %#v", plugins[0](nil))
+	}
+	// Close the DB before t.TempDir's cleanup removes it: Windows refuses
+	// to delete a file that is still open.
+	t.Cleanup(func() { s.DB.Close() })
 }
 
 func TestSetupWithoutDBIsPurelyInMemory(t *testing.T) {
