@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -18,7 +19,13 @@ import (
 )
 
 func exchange(network, target string, wire []byte) (string, error) {
-	conn, err := net.DialTimeout(network, target, 5*time.Second)
+	var conn net.Conn
+	var err error
+	if network == "tcp-tls" {
+		conn, err = tls.Dial("tcp", target, nil) // trusts SSL_CERT_FILE
+	} else {
+		conn, err = net.DialTimeout(network, target, 5*time.Second)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -117,6 +124,7 @@ func runSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
 	target := fs.String("target", "", "host:port")
 	udp := fs.Bool("udp", false, "send over UDP")
+	overTLS := fs.Bool("tls", false, "send over TLS")
 	_ = fs.Parse(args)
 	in, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -126,7 +134,11 @@ func runSend(args []string) error {
 	if err != nil {
 		return err
 	}
-	answer, err := exchange(network(*udp), *target, wire)
+	via := network(*udp)
+	if *overTLS {
+		via = "tcp-tls"
+	}
+	answer, err := exchange(via, *target, wire)
 	if err != nil {
 		return err
 	}

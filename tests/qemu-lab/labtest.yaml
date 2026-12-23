@@ -110,6 +110,26 @@ suites:
               run: '"$LT_RUN_DIR/lab/client/cases.sh" content'
               env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
               timeout: 6m
+      - id: blocks
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" blocks'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: reload
+        steps:
+          - id: signal
+            exec:
+              vm: server
+              run: systemctl kill -s USR1 coredns && for i in $(seq 50); do journalctl -u coredns | grep -q 'Reloading complete' && exit 0; sleep 0.2; done; journalctl -u coredns | tail; exit 1
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" reloaded'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
       - id: large-zone
         steps:
           - id: run

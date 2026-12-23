@@ -137,6 +137,27 @@ onboarding() {
 	validated "resolver validates it, too" "192\.0\.2\.10" A www.shop.noglue.
 }
 
+# Several server blocks on one address, DNS over TLS, and a reload.
+blocks() {
+	accepted "onboarding at the port's second server block" onboard second.test. "$T"
+	mkzone second.test. 1 </dev/null
+	accepted "its content" publish second.test. "$T"
+	validated "resolver validates it" "192\.0\.2\.10" A www.second.test.
+	mkzone second.test. 10 <<<"dot 60 IN TXT over-tls"
+	sazuctl publish-zone -zone second.test. -zsk-key second.test.zsk -zonefile second.test.zone | grep -A1 'wire bytes' | tail -n 1 >dot.hex
+	prints "a push over DNS over TLS is accepted" "^NOERROR$" sazulab send -tls -target server.lab:853 <dot.hex
+	validated "and served on port 53" over-tls TXT dot.second.test.
+}
+
+# after a reload of the Corefile
+reloaded() {
+	validated "content survives a reload" over-tls TXT dot.second.test.
+	prints "a replay from before the reload is refused" "REFUSED ERR_STALE_SERIAL" sazulab send -target "$T" <dot.hex
+	mkzone second.test. 1 <<<"dot 60 IN TXT reloaded"
+	accepted "publish after the reload" publish second.test. "$T"
+	validated "it is served" reloaded TXT dot.second.test.
+}
+
 content() {
 	before=$(serial $Z)
 	mkzone $Z 1 <<-ZONE

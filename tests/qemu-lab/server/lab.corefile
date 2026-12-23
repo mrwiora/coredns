@@ -1,6 +1,7 @@
 (main) {
 	bind {$LAB_IP}
-	sazu . {
+	cache 300
+	sazu {
 		db /var/lib/sazu/sazu.db
 		trust_anchor /etc/sazu/root.ds
 		rate_limit 500 500
@@ -11,6 +12,15 @@
 }
 
 .:53 {
+	import main
+}
+
+second.test:53 {
+	import main
+}
+
+tls://.:853 {
+	tls /etc/sazu/cert.pem /etc/sazu/key.pem
 	import main
 }
 
