@@ -31,6 +31,14 @@ soa:
   minttl: 3600
 
 records:
+  # The name servers of the zone: list all of them here, the same ones as
+  # at your registrar.
+  - name: "@"
+    type: NS
+    value: ns1.{{.Zone}}
+  - name: ns1
+    type: A
+    value: 203.0.113.1
   - name: www
     type: A
     value: 203.0.113.10

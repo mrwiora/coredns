@@ -5,9 +5,9 @@ Rotating a key for {{.Zone}} -- you need to choose which kind:
   ----------------------------------------
   Rotates the zone-signing key that signs day-to-day zone content. This
   server never anchors a ZSK to a parent DS record, so rotating it needs
-  no registrar interaction and no waiting for DNS propagation -- it takes
-  effect the moment your push is accepted. Choose this for routine,
-  frequent key hygiene.
+  no registrar interaction. It takes two runs: the first registers the new
+  ZSK, then you publish the zone signed by it, then the second run retires
+  the old one. Choose this for routine, frequent key hygiene.
 {{if .HasZSK}}
   This zone already has a registered ZSK (key tag {{.ZSKKeyTag}}). Run:
 

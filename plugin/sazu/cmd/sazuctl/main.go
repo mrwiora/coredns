@@ -11,6 +11,7 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -141,6 +142,8 @@ func main() {
 		err = runRetireZSK(os.Args[2:])
 	case "rotate-key":
 		err = runRotateKey(os.Args[2:])
+	case "renew-keys":
+		err = runRenewKeys(os.Args[2:])
 	case "cancel-rollover":
 		err = runCancelRollover(os.Args[2:])
 	case "decommission-zone":
@@ -160,7 +163,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sazuctl <keygen|ds|init-zone|zone-convert|push|publish-trust|publish-zone|contact|add-zsk|retire-zsk|rotate-key|decommission-zone> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sazuctl <keygen|ds|init-zone|zone-convert|publish-trust|publish-zone|contact|add-zsk|retire-zsk|rotate-key|renew-keys|cancel-rollover|decommission-zone> [flags]")
 	fmt.Fprintln(os.Stderr, "  sazuctl init-zone -zone <zone> [-out <path>] [-format yaml|bind]")
 	fmt.Fprintln(os.Stderr, "  sazuctl zone-convert -in <path.yaml> -out <path.zone> [-zone <zone>]")
 	fmt.Fprintln(os.Stderr, "  sazuctl keygen -out <path> [-zone <owner>] [-role ksk|zsk] [-key-passphrase-file <path>]")
@@ -169,18 +172,19 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  sazuctl publish-zone -zone <zone> -zsk-key <path> -zonefile <path> [-previous-serial N] [-keep-serial] [-denial-of-existence nsec3|nsec] [-nsec3-iterations N] [-nsec3-salt HEX] [-nsec3-opt-out] [-target host:port|url] [-key-passphrase-file <path>]")
 	fmt.Fprintln(os.Stderr, "  sazuctl contact -zone <zone> -key <path> [-address mailto:you@example.org]... [-clear] [-udp] [-target host:port|url] [-key-passphrase-file <path>]")
 	fmt.Fprintln(os.Stderr, "  sazuctl add-zsk -zone <zone> -ksk-key <path> -zsk-key <path> -target host:port|url [-udp] [-key-passphrase-file <path>] [-zsk-key-passphrase-file <path>]")
-	fmt.Fprintln(os.Stderr, "  sazuctl retire-zsk -zone <zone> -ksk-key <path> -zsk-key <path> -target host:port|url [-udp] [-key-passphrase-file <path>] [-zsk-key-passphrase-file <path>]")
+	fmt.Fprintln(os.Stderr, "  sazuctl retire-zsk -zone <zone> -ksk-key <path> -zsk-key <path> -target host:port|url [-force] [-udp] [-key-passphrase-file <path>] [-zsk-key-passphrase-file <path>]")
+	fmt.Fprintln(os.Stderr, "  sazuctl renew-keys -zone <zone> -ksk-key <path> -target host:port|url [-validity 720h] [-udp] [-key-passphrase-file <path>]")
 	fmt.Fprintln(os.Stderr, "  sazuctl rotate-key -zone <zone> [-role ksk|zsk] -target host:port|url [-udp (role zsk only)] ... (run with no -role for an explanation of the choice)")
 	fmt.Fprintln(os.Stderr, "  sazuctl cancel-rollover -zone <zone> -ksk-key <path> [-target host:port|url] [-zone-version N] [-key-passphrase-file <path>]")
 	fmt.Fprintln(os.Stderr, "  sazuctl decommission-zone -zone <zone> -ksk-key <path> -yes [-target host:port|url] [-key-passphrase-file <path>]")
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "-key-passphrase-file encrypts/decrypts the key file at rest (§11.6); omit it for a plain BIND-format key file (the default).")
-	fmt.Fprintln(os.Stderr, "-target accepts an https:// URL to push over DNS over HTTPS (RFC 8484) instead of TCP. Required (not optional) for add-zsk, retire-zsk, and rotate-key: each needs to query the zone's current DNSKEY set live before it can correctly re-sign the complete resulting set -- see fetchCurrentDNSKEYs' own doc comment.")
+	fmt.Fprintln(os.Stderr, "-target accepts an https:// URL to push over DNS over HTTPS (RFC 8484) instead of TCP. Required (not optional) for add-zsk, retire-zsk, renew-keys, and rotate-key: each needs to query the zone's current DNSKEY set live before it can correctly re-sign the complete resulting set -- see fetchCurrentDNSKEYs' own doc comment.")
 	fmt.Fprintln(os.Stderr, "TCP is the default and always used for push/publish-trust/publish-zone/rotate-key -role ksk (a compliant server refuses those over UDP regardless of size); -udp, where offered, opts other pushes back into UDP, falling back to TCP with a warning if the push is too large for one safe datagram.")
 	fmt.Fprintln(os.Stderr, "-denial-of-existence (publish-zone) picks the authenticated denial-of-existence proof for this push: nsec3 (the default) additionally hides the zone's name set from enumeration; nsec falls back to plain RFC 4034 NSEC. -nsec3-iterations and -nsec3-salt (hex, e.g. AABBCCDD) default to RFC 9276's current guidance (0, none) if omitted, and -nsec3-opt-out sets the Opt-Out flag; all three are ignored under -denial-of-existence=nsec.")
 	fmt.Fprintln(os.Stderr, "-zonefile (publish-zone) accepts a YAML zone definition (.yaml/.yml) as a drop-in alternative to a raw zone file -- see 'sazuctl init-zone' to create a starter one.")
 	fmt.Fprintln(os.Stderr, "decommission-zone permanently removes a zone -- its KSK, every ZSK, all content, and its contact registration -- from the server; -yes is required as an explicit confirmation, and -ksk-key must already be the zone's own real KSK (never generated here).")
-	fmt.Fprintln(os.Stderr, "A zone's KSK and ZSK are generated together, once, by 'sazuctl publish-trust': the KSK anchors the chain of trust at your registrar (see 'sazuctl ds') and is never needed again except for a future rollover; the ZSK it registers alongside it authenticates and signs every routine 'sazuctl publish-zone' push from then on. See keys.go's KeyRole doc comment (plugin/sazu) for the reasoning.")
+	fmt.Fprintln(os.Stderr, "A zone's KSK and ZSK are generated together, once, by 'sazuctl publish-trust': the KSK anchors the chain of trust at your registrar (see 'sazuctl ds') and is needed again only to change the zone's keys or contact, and to run 'sazuctl renew-keys' before its signature over the DNSKEY RRset expires (30 days by default); the ZSK it registers alongside it authenticates and signs every routine 'sazuctl publish-zone' push from then on. See keys.go's KeyRole doc comment (plugin/sazu) for the reasoning.")
 	fmt.Fprintln(os.Stderr, "There is no partial/differential update command: publish-zone's zone file is the zone's complete, authoritative content, and every change -- however small -- is a fresh full push of the whole thing. See plugin/sazu/README.md's \"Considered approaches for differential updates\" for why.")
 }
 
@@ -524,8 +528,13 @@ func runPublishTrust(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("Trust established: this KSK is the zone's chain-of-trust anchor (verify it against your registrar -- see 'sazuctl ds'), and the ZSK above is now registered to authenticate and sign every routine 'sazuctl publish-zone' push. The KSK is not needed again unless it's rolled over.")
-	return signSelfVerifyAndSend(*zone, wire, ksk, *target, false)
+	fmt.Println("Requesting trust: this KSK becomes the zone's chain-of-trust anchor (its DS must be at your registrar -- see 'sazuctl ds'), and the ZSK authenticates and signs every routine 'sazuctl publish-zone' push.")
+	if err := signSelfVerifyAndSend(*zone, wire, ksk, *target, false); err != nil {
+		return err
+	}
+	fmt.Printf("Keep the KSK offline, but run 'sazuctl renew-keys' with it before %s: its signature over the zone's keys expires then, and the zone stops validating.\n",
+		time.Now().Add(sazu.DefaultSignatureValidity).UTC().Format(time.DateOnly))
+	return nil
 }
 
 // runPublishZone sends a zone's complete, authoritative content,
@@ -634,12 +643,134 @@ func runPublishZone(args []string) error {
 			}
 		}
 	}
-	inception, expiration := sig0Window()
-	wire, err := sazu.SignUpdate(m, zsk, zskPriv, inception, expiration)
+	if err := sendContentPush(*zone, m, zsk, zskPriv, *target); err != nil {
+		return err
+	}
+	if *target != "" {
+		noteKeySignatureExpiry(*target, *zone)
+	}
+	return nil
+}
+
+// sendContentPush signs and sends m: as one message if it fits, otherwise
+// in segments, which the server puts together and applies at once when it
+// has the last one.
+func sendContentPush(zone string, m *dns.Msg, zsk *dns.DNSKEY, zskPriv ed25519.PrivateKey, target string) error {
+	msgs, err := sazu.SplitContentPush(m)
 	if err != nil {
 		return err
 	}
-	return signSelfVerifyAndSend(*zone, wire, zsk, *target, false)
+	for i, msg := range msgs {
+		if len(msgs) > 1 {
+			fmt.Printf("Segment %d of %d\n", i+1, len(msgs))
+		}
+		for attempt := 1; ; attempt++ {
+			// Signed just before it is sent: a long push can outlast one
+			// SIG(0) lifetime.
+			inception, expiration := sig0Window()
+			wire, err := sazu.SignUpdate(msg, zsk, zskPriv, inception, expiration)
+			if err != nil {
+				return err
+			}
+			stored, err := sendSigned(zone, wire, zsk, target, false)
+			if errors.Is(err, errRateLimited) && len(msgs) > 1 && attempt < 10 {
+				fmt.Printf("Rate limited; continuing in %s.\n", rateLimitWait)
+				time.Sleep(rateLimitWait)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if stored && i == len(msgs)-1 {
+				return fmt.Errorf("the server is still missing segments (it may have restarted meanwhile); run the command again")
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// rateLimitWait is how long a segmented push pauses when the server's
+// per-address limit, which counts by the minute, is reached.
+var rateLimitWait = 15 * time.Second
+
+// noteKeySignatureExpiry prints a reminder when the KSK's signature over the
+// zone's DNSKEY RRset, which content pushes never renew, expires before long.
+func noteKeySignatureExpiry(target, zone string) {
+	expires, ok := keySignatureExpiry(target, zone)
+	if ok && time.Until(expires) < 10*24*time.Hour {
+		fmt.Printf("WARNING: the KSK's signature over %s's DNSKEY RRset expires %s. Run 'sazuctl renew-keys' before then, or the zone stops validating.\n",
+			zone, expires.UTC().Format(time.RFC3339))
+	}
+}
+
+// keySignatureExpiry returns when the last RRSIG over the DNSKEY RRset that
+// target serves for zone expires.
+func keySignatureExpiry(target, zone string) (expires time.Time, ok bool) {
+	resp, err := queryTargetDO(target, zone, dns.TypeDNSKEY, true)
+	if err != nil {
+		return time.Time{}, false
+	}
+	for _, rr := range resp.Answer {
+		if sig, isSig := rr.(*dns.RRSIG); isSig && sig.TypeCovered == dns.TypeDNSKEY {
+			if t := time.Unix(int64(sig.Expiration), 0); t.After(expires) {
+				expires, ok = t, true
+			}
+		}
+	}
+	return expires, ok
+}
+
+// runRenewKeys re-signs a zone's DNSKEY RRset, unchanged, with its KSK. Only
+// the KSK may sign it, so routine content pushes, which are signed by the
+// ZSK, can't keep that signature fresh.
+func runRenewKeys(args []string) error {
+	fs := flag.NewFlagSet("renew-keys", flag.ExitOnError)
+	zone := fs.String("zone", "", "zone whose DNSKEY RRset to sign again")
+	kskPath := fs.String("ksk-key", "", "path to the zone's KSK (must already exist)")
+	target := fs.String("target", "", "host:port, or an https:// URL for DNS over HTTPS, to send the signed push to")
+	validity := fs.Duration("validity", sazu.DefaultSignatureValidity, "how long the new signature is valid; the next renewal has to happen before it ends")
+	udp := addUDPFlag(fs)
+	passphraseFile := addPassphraseFlag(fs)
+	zoneVersion := addZoneVersionFlag(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *zone == "" || *kskPath == "" || *target == "" {
+		return fmt.Errorf("-zone, -ksk-key and -target are required (the zone's current DNSKEY set is read from -target)")
+	}
+	if *validity < time.Hour || *validity > 366*24*time.Hour {
+		return fmt.Errorf("-validity must be between 1h and 8784h (a year)")
+	}
+	passphrase, err := readPassphraseFile(*passphraseFile)
+	if err != nil {
+		return err
+	}
+	kskPriv, err := sazu.LoadPrivateKey(*kskPath, passphrase)
+	if err != nil {
+		return fmt.Errorf("-ksk-key %s: %w", *kskPath, err)
+	}
+	ksk := sazu.DNSKEYFor(*zone, kskPriv, true)
+	printKeyInfo(*kskPath, ksk)
+
+	current, err := fetchCurrentDNSKEYs(*target, *zone)
+	if err != nil {
+		return err
+	}
+	m, err := sazu.BuildRenewKeysPush(*zone, current, ksk, kskPriv, *validity)
+	if err != nil {
+		return err
+	}
+	if err := addVersionPrereq(m, *zone, *zoneVersion, *target, false); err != nil {
+		return err
+	}
+	inception, expiration := sig0Window()
+	wire, err := sazu.SignUpdate(m, ksk, kskPriv, inception, expiration)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Signing %s's %d DNSKEY(s) again, valid until %s\n", *zone, len(current), time.Now().Add(*validity).UTC().Format(time.RFC3339))
+	return signSelfVerifyAndSend(*zone, wire, ksk, *target, *udp)
 }
 
 // runContact registers or clears a zone's §11.4 registration-contact
@@ -885,6 +1016,7 @@ func runRetireZSK(args []string) error {
 	zskPath := fs.String("zsk-key", "", "path to the ZSK being retired (must already exist)")
 	target := fs.String("target", "", "host:port, or an https:// URL for DNS over HTTPS, to send the signed push to (omit to just self-verify)")
 	udp := addUDPFlag(fs)
+	force := fs.Bool("force", false, "retire the ZSK even though it signed the content being served, which stops validating until the next 'sazuctl publish-zone' (for a stolen key)")
 	kskPassphraseFile := addPassphraseFlag(fs)
 	zskPassphraseFile := fs.String("zsk-key-passphrase-file", "", "like -key-passphrase-file, but for -zsk-key")
 	zoneVersion := addZoneVersionFlag(fs)
@@ -913,6 +1045,17 @@ func runRetireZSK(args []string) error {
 	}
 	printKeyInfo(*zskPath, zsk)
 
+	if !*force {
+		inUse, err := signsServedContent(*target, *zone, zsk)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return fmt.Errorf("the content %s serves for %s is signed by this ZSK (key tag %d) and would stop validating: "+
+				"run 'sazuctl publish-zone' with another registered ZSK first, or pass -force if this key is compromised", *target, *zone, zsk.KeyTag())
+		}
+	}
+
 	// See runAddZSK's identical comment: the DNSKEY RRset's RRSIG must
 	// cover its complete remaining membership after this key is gone,
 	// not just the deletion itself, which is why this needs a live
@@ -936,6 +1079,21 @@ func runRetireZSK(args []string) error {
 	}
 	fmt.Printf("Retiring ZSK key tag %d for %s, authenticated by key tag %d\n", zsk.KeyTag(), *zone, ksk.KeyTag())
 	return signSelfVerifyAndSend(*zone, wire, ksk, *target, *udp)
+}
+
+// signsServedContent reports whether zsk made the signature over the SOA
+// that target serves for zone.
+func signsServedContent(target, zone string, zsk *dns.DNSKEY) (bool, error) {
+	resp, err := queryTargetDO(target, zone, dns.TypeSOA, true)
+	if err != nil {
+		return false, fmt.Errorf("querying %s for %s's current SOA: %w", target, zone, err)
+	}
+	for _, rr := range resp.Answer {
+		if sig, ok := rr.(*dns.RRSIG); ok && sig.KeyTag == zsk.KeyTag() && sig.Algorithm == zsk.Algorithm {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // rotateKeyChoiceData is rotate-key-choice.txt's template data.
@@ -992,15 +1150,30 @@ func runRotateKey(args []string) error {
 		if *keyPath == "" || *currentZSKPath == "" || *newZSKPath == "" {
 			return fmt.Errorf("-role zsk needs -key (the KSK, or any authorized key), -current-zsk-key, and -new-zsk-key")
 		}
-		if err := runAddZSK([]string{
-			"-zone", *zone, "-ksk-key", *keyPath, "-key-passphrase-file", *passphraseFile,
-			"-zsk-key", *newZSKPath, "-zsk-key-passphrase-file", *newPassphraseFile,
-			"-target", *target, udpFlagArg(*udp),
-		}); err != nil {
-			return fmt.Errorf("registering the new ZSK: %w", err)
+		// The pre-publish method (RFC 6781 §4.1.1.1): the old ZSK can only
+		// go once nothing served is signed by it, so this takes two runs
+		// with a publish-zone in between.
+		registered, err := zskIsRegistered(*newZSKPath, *newPassphraseFile, *target, *zone)
+		if err != nil {
+			return err
 		}
-		fmt.Println()
-		fmt.Println("New ZSK registered. Retiring the old one now:")
+		if !registered {
+			if err := runAddZSK([]string{
+				"-zone", *zone, "-ksk-key", *keyPath, "-key-passphrase-file", *passphraseFile,
+				"-zsk-key", *newZSKPath, "-zsk-key-passphrase-file", *newPassphraseFile,
+				"-target", *target, udpFlagArg(*udp),
+			}); err != nil {
+				return fmt.Errorf("registering the new ZSK: %w", err)
+			}
+			fmt.Println()
+			fmt.Println("The new ZSK is registered; the old one still is, too. To finish the rotation:")
+			fmt.Println("  1. wait an hour (the DNSKEY RRset's TTL), so that resolvers know the new key")
+			fmt.Printf("  2. sazuctl publish-zone -zone %s -zsk-key %s ...\n", *zone, *newZSKPath)
+			fmt.Println("  3. wait until the old signatures have left caches (the longest TTL in your zone)")
+			fmt.Println("  4. run this same command again: it then retires the old ZSK")
+			return nil
+		}
+		fmt.Println("The new ZSK is already registered. Retiring the old one:")
 		fmt.Println()
 		// Note: the old ZSK's own passphrase, if it has one, isn't
 		// forwarded here -- rotate-key -role zsk only accepts one
@@ -1012,7 +1185,7 @@ func runRotateKey(args []string) error {
 			"-zsk-key", *currentZSKPath,
 			"-target", *target, udpFlagArg(*udp),
 		}); err != nil {
-			return fmt.Errorf("retiring the old ZSK (the new one is already registered and usable): %w", err)
+			return fmt.Errorf("retiring the old ZSK (the new one is registered and usable): %w", err)
 		}
 		return nil
 	case "ksk":
@@ -1100,6 +1273,28 @@ func runRotateKey(args []string) error {
 	}
 }
 
+// zskIsRegistered reports whether target serves the key at path, which need
+// not exist, as a DNSKEY of zone.
+func zskIsRegistered(path, passphraseFile, target, zone string) (bool, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return false, nil
+	}
+	zsk, _, err := loadOptionalZSK(path, passphraseFile, zone)
+	if err != nil {
+		return false, err
+	}
+	current, err := fetchCurrentDNSKEYs(target, zone)
+	if err != nil {
+		return false, err
+	}
+	for _, k := range current {
+		if sameKeyMaterial(k, zsk) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // udpFlagArg renders -udp as a flag argument, so rotate-key -role zsk can
 // forward its own -udp choice into the add-zsk/retire-zsk calls it
 // makes internally.
@@ -1164,8 +1359,16 @@ func fetchCurrentSerial(target, zone string) (serial uint32, ok bool, err error)
 // queryTarget sends one ordinary query for zone/qtype to target -- over
 // TCP for a host:port, or as a DNS over HTTPS POST for an https:// URL.
 func queryTarget(target, zone string, qtype uint16) (*dns.Msg, error) {
+	return queryTargetDO(target, zone, qtype, false)
+}
+
+// queryTargetDO is queryTarget, asking for RRSIGs too if do is set.
+func queryTargetDO(target, zone string, qtype uint16, do bool) (*dns.Msg, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(zone), qtype)
+	if do {
+		q.SetEdns0(dns.MaxMsgSize, true)
+	}
 	wire, err := q.Pack()
 	if err != nil {
 		return nil, err
@@ -1320,17 +1523,31 @@ func chooseNetwork(wireLen int, allowUDP bool) (network, warning string) {
 // safe datagram (never for onboarding or a KSK rollover, which the
 // server refuses over UDP), and otherwise warns and uses TCP.
 func signSelfVerifyAndSend(zone string, wire []byte, key *dns.DNSKEY, target string, allowUDP bool) error {
+	_, err := sendSigned(zone, wire, key, target, allowUDP)
+	return err
+}
+
+// replyTimeout is how long to wait for the server's verdict. At onboarding
+// and KSK rollover the server first walks the chain of trust from the root.
+const replyTimeout = 45 * time.Second
+
+// errRateLimited: the server refused the message for the sender's rate.
+var errRateLimited = errors.New("too many updates from this address in the last minute")
+
+// sendSigned is signSelfVerifyAndSend that also reports whether the server
+// stored the message as a segment of a push it doesn't have complete yet.
+func sendSigned(zone string, wire []byte, key *dns.DNSKEY, target string, allowUDP bool) (stored bool, err error) {
 	if strings.HasPrefix(target, "http://") {
-		return fmt.Errorf("-target %s: DNS over HTTPS requires an https:// URL (RFC 8484 §5)", target)
+		return false, fmt.Errorf("-target %s: DNS over HTTPS requires an https:// URL (RFC 8484 §5)", target)
 	}
 	if err := sazu.VerifySIG0(wire, key); err != nil {
-		return fmt.Errorf("self-verification failed (this would be a bug): %w", err)
+		return false, fmt.Errorf("self-verification failed (this would be a bug): %w", err)
 	}
 	fmt.Printf("Self-verification: OK (%d bytes)\n", len(wire))
 
 	if target == "" {
 		fmt.Printf("No -target given; wire bytes (hex):\n%x\n", wire)
-		return nil
+		return false, nil
 	}
 
 	if strings.HasPrefix(target, "https://") {
@@ -1342,16 +1559,16 @@ func signSelfVerifyAndSend(zone string, wire []byte, key *dns.DNSKEY, target str
 		fmt.Println(warning)
 	}
 
-	conn, err := net.Dial(network, target)
+	conn, err := net.DialTimeout(network, target, 5*time.Second)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return err
+	if err := conn.SetDeadline(time.Now().Add(replyTimeout)); err != nil {
+		return false, err
 	}
 	if err := writeRequest(conn, network, wire); err != nil {
-		return err
+		return false, err
 	}
 	if network == "udp" {
 		fmt.Printf("Sent %d bytes to %s over UDP (-udp given)\n", len(wire), target)
@@ -1361,26 +1578,23 @@ func signSelfVerifyAndSend(zone string, wire []byte, key *dns.DNSKEY, target str
 
 	buf, err := readResponse(conn, network)
 	if err != nil {
-		fmt.Printf("No response (%v) -- fine if nothing is listening yet; "+
-			"the push itself encoded, signed, and self-verified correctly.\n", err)
-		return nil
+		return false, fmt.Errorf("no response from %s, so it is unknown whether the push was applied: %w", target, err)
 	}
 
 	resp := new(dns.Msg)
 	if err := resp.Unpack(buf); err != nil {
-		fmt.Printf("Response (%d bytes, did not parse as a DNS message: %v):\n%x\n", len(buf), err, buf)
-		return nil
+		return false, fmt.Errorf("the response (%d bytes) is not a DNS message: %w", len(buf), err)
 	}
 	return interpretResponse(zone, key, resp)
 }
 
 // httpsClient carries DNS over HTTPS requests.
-var httpsClient = &http.Client{Timeout: 5 * time.Second}
+var httpsClient = &http.Client{Timeout: replyTimeout}
 
 // sendOverHTTP sends wire to target (an "https://" URL, with the RFC
 // 8484 path appended) as a DNS over HTTPS POST: the exact wire bytes
 // SIG(0) was computed over, Content-Type application/dns-message.
-func sendOverHTTP(zone string, wire []byte, key *dns.DNSKEY, target string) error {
+func sendOverHTTP(zone string, wire []byte, key *dns.DNSKEY, target string) (stored bool, err error) {
 	url := strings.TrimRight(target, "/") + doh.Path
 	body := bytes.NewReader(wire)
 	contentType := doh.MimeType
@@ -1388,27 +1602,24 @@ func sendOverHTTP(zone string, wire []byte, key *dns.DNSKEY, target string) erro
 
 	req, err := http.NewRequest(http.MethodPost, url, body)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Content-Type", contentType)
 
 	resp, err := httpsClient.Do(req)
 	if err != nil {
-		fmt.Printf("No response (%v) -- fine if nothing is listening yet; "+
-			"the push itself encoded, signed, and self-verified correctly.\n", err)
-		return nil
+		return false, fmt.Errorf("no response from %s, so it is unknown whether the push was applied: %w", target, err)
 	}
 	defer resp.Body.Close()
 	fmt.Printf("Sent %d bytes to %s as %s (HTTP status %d)\n", len(wire), url, carrier, resp.StatusCode)
 
 	buf, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("reading response body: %w", err)
+		return false, fmt.Errorf("reading response body: %w", err)
 	}
 	respMsg := new(dns.Msg)
 	if err := respMsg.Unpack(buf); err != nil {
-		fmt.Printf("Response (%d bytes, did not parse as a DNS message: %v):\n%x\n", len(buf), err, buf)
-		return nil
+		return false, fmt.Errorf("the response (HTTP status %d, %d bytes) is not a DNS message: %w", resp.StatusCode, len(buf), err)
 	}
 	return interpretResponse(zone, key, respMsg)
 }
@@ -1460,36 +1671,45 @@ func readResponse(conn net.Conn, network string) ([]byte, error) {
 // Error) -- by far the
 // most common reason a first-contact push gets refused, and the one with
 // a concrete, actionable next step.
-func interpretResponse(zone string, key *dns.DNSKEY, resp *dns.Msg) error {
+func interpretResponse(zone string, key *dns.DNSKEY, resp *dns.Msg) (stored bool, err error) {
+	status, _ := diagnosticStatus(resp)
 	if resp.Rcode == dns.RcodeSuccess {
+		if status == sazu.StatusSegmentStored {
+			fmt.Printf("Segment stored (the server has %s).\n", diagnosticDetail(resp))
+			return true, nil
+		}
 		fmt.Println("Accepted (NOERROR).")
-		return nil
+		return false, nil
 	}
 
-	status, _ := diagnosticStatus(resp)
 	switch status {
 	case statusErrNoDSPublished:
 		printNoDSGuidance(zone, key)
-		return fmt.Errorf("denied: no DS record published for %s yet", zone)
+		return false, fmt.Errorf("denied: no DS record published for %s yet", zone)
 	case statusErrUnknownSigner:
 		printUnknownSignerGuidance(zone, key)
-		return fmt.Errorf("denied: a DS record for %s is already published, but not for this key", zone)
+		return false, fmt.Errorf("denied: a DS record for %s is already published, but not for this key", zone)
 	case "ERR_STALE_VERSION":
-		return fmt.Errorf("denied: %s's version changed since this was signed (another control change was applied "+
+		return false, fmt.Errorf("denied: %s's version changed since this was signed (another control change was applied "+
 			"first, or this is a replay) -- re-run the command so it reads the current version", zone)
 	case "ERR_ROLLOVER_PENDING":
-		return fmt.Errorf("rollover recorded as pending: it was not co-signed by the current KSK, so the server holds it "+
+		return false, fmt.Errorf("rollover recorded as pending: it was not co-signed by the current KSK, so the server holds it "+
 			"for its hold-down and alerts the zone's contact (%s) -- re-run the same command then to complete it",
 			diagnosticDetail(resp))
+	case "ERR_RATE_LIMITED":
+		return false, fmt.Errorf("denied: %w", errRateLimited)
 	case "ERR_VERSION_REQUIRED":
-		return fmt.Errorf("denied: this change must carry %s's current version -- pass -target or -zone-version", zone)
+		return false, fmt.Errorf("denied: this change must carry %s's current version -- pass -target or -zone-version", zone)
 	}
 
 	rcodeName := dns.RcodeToString[resp.Rcode]
 	if status != "" {
-		return fmt.Errorf("denied: %s (%s)", rcodeName, status)
+		if detail := diagnosticDetail(resp); detail != "" {
+			status += ": " + detail
+		}
+		return false, fmt.Errorf("denied: %s (%s)", rcodeName, status)
 	}
-	return fmt.Errorf("denied: %s", rcodeName)
+	return false, fmt.Errorf("denied: %s", rcodeName)
 }
 
 // statusErrNoDSPublished mirrors the constant of the same name in

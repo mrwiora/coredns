@@ -125,8 +125,8 @@ func TestYamlZoneToRRsBuildsSOAAndRecords(t *testing.T) {
 	if soa.Hdr.Ttl != 600 {
 		t.Fatalf("soa Hdr.Ttl = %d, want 600 (the zone's default ttl)", soa.Hdr.Ttl)
 	}
-	if len(rrs) != 3 {
-		t.Fatalf("expected 3 records, got %d: %+v", len(rrs), rrs)
+	if len(rrs) != 4 {
+		t.Fatalf("expected the 3 records and the default NS, got %d: %+v", len(rrs), rrs)
 	}
 	www, ok := rrs[0].(*dns.A)
 	if !ok || www.Hdr.Name != "www.example.org." || !www.A.Equal(net.IPv4(203, 0, 113, 10)) || www.Hdr.Ttl != 600 {
@@ -203,7 +203,7 @@ records:
 	if err != nil {
 		t.Fatalf("loadYAMLZone: %v", err)
 	}
-	if soa.Serial != 2026091500 || len(rrs) != 1 {
+	if soa.Serial != 2026091500 || len(rrs) != 2 {
 		t.Fatalf("unexpected result: soa=%+v rrs=%+v", soa, rrs)
 	}
 }

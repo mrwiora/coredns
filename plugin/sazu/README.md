@@ -9,8 +9,8 @@ account or API-key handshake. The server never holds a private key.
 
 See the protocol specification ([`readme.md` in
 github.com/mrwiora/sazu](https://github.com/mrwiora/sazu/blob/main/readme.md))
-for the full protocol. This plugin implements all of it: chain-of-trust
-onboarding, full-zone pushes, KSK/ZSK management and rollover, replay
+for the full protocol. This plugin implements it for a single server: chain-of-trust
+onboarding, full-zone pushes (in segments if they exceed one DNS message), KSK/ZSK management and rollover, replay
 protection, quotas, persistence, an audit trail, the delegation-change
 monitor (`sazu-watchd`), and pushes over UDP, TCP or DNS over HTTPS. Treat
 it as a working proof of concept, not a production-ready deployment.
@@ -27,8 +27,9 @@ zone (walked all the way from the DNS root). Once that succeeds, the KSK is
 *pinned* and the ZSK is registered alongside it. From then on, every
 routine content push (`sazuctl publish-zone`) is authenticated and signed
 entirely by that ZSK, checked by cryptographic signature alone, with no
-re-check against the parent chain on each push and no need to ever touch
-the KSK again — unless it's deliberately rolled over.
+re-check against the parent chain on each push. The KSK is needed again only
+to change the zone's keys or contact, and to renew its signature over the
+DNSKEY RRset (`sazuctl renew-keys`) before that expires.
 
 *sazu* also answers ordinary queries for the zones it has onboarded, directly
 from the content it has accepted — see [Serving](#serving).
@@ -44,13 +45,14 @@ it has to be pieced back together from the sections above.
 | **Use case** | Anchors the chain of trust: the only key ever matched against a DS record at your registrar. Authenticates `publish-trust`, a KSK rollover, and every other change to the zone's key set or contact (`add-zsk`, `retire-zsk`, `contact`, `decommission-zone`), and is the only key allowed to sign the DNSKEY RRset. | Routine, day-to-day key: authenticates and signs every `publish-zone` content push -- and nothing else. An automation box running scheduled pushes only ever needs this one, and a stolen ZSK can't register keys, retire keys, or redirect alerts. |
 | **Created** | `sazuctl publish-trust` — always generated together with its paired ZSK, never on its own. | Same `publish-trust` call, paired with the KSK from the start. |
 | **Registrar interaction** | Required — a DS record at your registrar, every time this key changes (onboarding or rollover). | **Never** — a ZSK is trusted purely because an already-trusted key (the KSK) vouched for it; `add-zsk`/`retire-zsk`/`rotate-key -role zsk` involve no registrar step at all. |
-| **How it expires** | It doesn't, on its own. Rotate deliberately with `rotate-key -role ksk` (best-practice hygiene, or a suspected compromise) — there is no forced cadence. | Same — doesn't expire on its own. Retire/replace on your own schedule (`retire-zsk` + `add-zsk`, or `rotate-key -role zsk` for both in one command). |
+| **How it expires** | It doesn't, on its own. Rotate deliberately with `rotate-key -role ksk` (best-practice hygiene, or a suspected compromise) — there is no forced cadence. | Same — doesn't expire on its own. Retire/replace on your own schedule (`retire-zsk` + `add-zsk`, or `rotate-key -role zsk`, which walks you through it in two runs). |
 | **What invalidates it** | Nothing automatic. Rolling it over never invalidates any registered ZSK (`KeyRegistry.PinKSK`). | Nothing automatic. Rolling the KSK over never invalidates it either — the two rotate completely independently. |
 
 **Signature validity windows** (the one place an actual clock matters):
 
 | Signature | Covers | Validity | What happens if you let it lapse |
 |---|---|---|---|
+| RRSIG over the DNSKEY RRset | The zone's key set. Only the KSK can make it, so `publish-zone`, which uses the ZSK, never renews it. | **30 days** by default; `sazuctl renew-keys -validity` sets another. | The whole zone fails to validate, however fresh its content is. **Run `sazuctl renew-keys` with the KSK before it expires.** `publish-zone` prints a reminder in the last 10 days, and `sazu-watchd` alerts the contact. |
 | RRSIG (zone content) | Every record in a `publish-zone` push — this is the one that determines whether your zone validates for real DNSSEC resolvers. | **30 days** (`DefaultSignatureValidity`), fixed regardless of which key signs it — using the KSK instead of the ZSK does not extend it. | Resolvers see an expired signature once their cache re-fetches past it — SERVFAIL for a validating resolver. **You must run `publish-zone` again at least this often**, even with zero content changes, purely to refresh signatures. |
 | SIG(0) (transaction) | The UPDATE message itself, for the ~1 hour around when `sazuctl` sends it. | ~1 hour, set fresh by `sazuctl` on every push; the server refuses anything longer than `max_sig0_lifetime` (default 1h5m). | Nothing to manage — this isn't a stored credential. A captured push still can't be applied twice or behind a newer one: content pushes must raise the SOA serial, and control changes must name the zone's current version (see [Replay protection](#replay-protection)). Never confuse this with the RRSIG window above; they protect different things on completely different timescales. |
 
@@ -70,6 +72,7 @@ sazu ZONES... {
     max_sig0_lifetime DURATION
     trust_anchor FILE
     rollover_hold_down DURATION
+    max_zone_size BYTES
 }
 ```
 
@@ -114,6 +117,11 @@ sazu ZONES... {
   `sazu-watchd` (above) reads this exact same file, so persistence is
   also what lets it monitor zones independently of whichever CoreDNS
   process wrote them.
+
+  Server blocks with the same PATH — `.:53` and `https://.:443`, say —
+  share one set of zones, so a push over either is served by both at once.
+  They must agree on `rate_limit`, `ip_rate_limit`, `rollover_hold_down`
+  and `max_zone_size`. Blocks *without* `db` never share anything.
 * `rate_limit FULL_PER_DAY KEY_MANAGEMENT_PER_DAY` overrides §11.2's per-zone
   push quotas, each enforced over a rolling 24h window: FULL_PER_DAY for a
   push that actually changes zone content (`publish-zone` — always a
@@ -123,7 +131,9 @@ sazu ZONES... {
   (`publish-trust`, `add-zsk`, `retire-zsk`, `rotate-key`), which costs
   this server far less to process, tracked independently.
   Defaults to `5 50` if omitted. An exceeded quota is refused with the
-  `ERR_QUOTA_EXCEEDED` diagnostic. Not persisted across a restart.
+  `ERR_QUOTA_EXCEEDED` diagnostic. Not persisted across a restart. Only
+  messages by the zone's own keys count: a registered one, or a new KSK once
+  the chain-of-trust check has proven it.
 * `ip_rate_limit UPDATES_PER_MINUTE` overrides §11.2's global, per-source-IP
   flood/scan throttle: a rolling 1-minute cap on UPDATE attempts from one
   address, independent of the per-zone quota above and of which zone
@@ -135,6 +145,8 @@ sazu ZONES... {
   verification, since it bounds raw attempt volume, not just
   successfully authenticated attempts. An exceeded limit is refused with
   the `ERR_RATE_LIMITED` diagnostic. Not persisted across a restart.
+  Independently, one address can cause at most 20 chain-of-trust checks per
+  zone and hour (same diagnostic).
 
   A first-contact or key-rollover attempt (the only operations expensive
   enough to be worth this) is additionally required to arrive over a
@@ -161,17 +173,24 @@ sazu ZONES... {
   built-in list (root KSK-2017 and KSK-2024) is only as current as the
   build; with a stale anchor, onboarding and KSK rollover fail for every
   zone at once after a root key rollover, so point this at a maintained
-  file for anything long-lived. A file that can't be loaded fails
-  startup rather than falling back.
+  file for anything long-lived. The file is read again whenever it is
+  needed, so an update takes effect without a restart. A file that can't be
+  loaded fails startup rather than falling back; if it breaks later, the
+  anchors read last stay in use and an error is logged.
 
 * `rollover_hold_down DURATION` — how long a KSK rollover that isn't
   co-signed by the current KSK waits before it can complete (see
   [Key rollover](#key-rollover)). Default `72h`; `0s` disables the
   hold-down.
 
+* `max_zone_size BYTES` — how large a content push sent in segments may be,
+  all its messages added up. Default `8388608` (8 MiB); above it, a push is
+  refused with `ERR_ZONE_TOO_LARGE`. `0` disables segments, so that a zone
+  has to fit one DNS message of 64 KiB (roughly 160 names).
+
 ### Status codes
 
-Every refusal carries a SAZU status code (e.g. `ERR_NO_DS_PUBLISHED`,
+Most refusals carry a SAZU status code (e.g. `ERR_NO_DS_PUBLISHED`,
 specification §10) as an RFC 8914 Extended DNS Error when the request
 carries EDNS(0) — `sazuctl` always sends it. The EXTRA-TEXT is the code,
 followed by `: ` and a detail where there is one (the failing RRset, a
@@ -202,8 +221,10 @@ parent are hosted, DS at the cut is answered from the parent.
 unsigned and out of the denial chain (RFC 4035 §2.2), NSEC3 chains
 include empty non-terminals and honour Opt-Out (RFC 5155 §7.1), and
 denial records use the RFC 9077 TTL. The server refuses a content push
-that breaks RFC 2181 §5.2/§10.1 or RFC 6672 §2.4
-(`ERR_INVALID_ZONE_CONTENT`).
+that isn't a valid zone — one apex SOA, apex NS records, no apex DS, RFC
+2181 §5.2/§10.1, RFC 6672 §2.4 — or whose NSEC or NSEC3 chain is
+incomplete or wrong (`ERR_INVALID_ZONE_CONTENT`). A zone without content
+yet answers SERVFAIL to everything but its DNSKEY RRset and version.
 
 ### Replay protection
 
@@ -216,7 +237,7 @@ per-message history:
   `ERR_STALE_SERIAL`. An older push, replayed or held back and delivered
   late, can never land over a newer one.
 * **Control changes** — onboarding, a KSK rollover, `add-zsk`/`retire-zsk`,
-  `contact`, `decommission-zone` — must carry the zone's current
+  `renew-keys`, `contact`, `cancel-rollover`, `decommission-zone` — must carry the zone's current
   **version** as an RFC 2136 prerequisite (a TXT record at
   `_sazu-version.<zone>` in the prerequisite section), and each accepted
   one increments it. A message names exactly one version, so it applies
@@ -322,6 +343,12 @@ real nameservers throughout.
      expire: 604800
      minttl: 3600
    records:
+     - name: "@"
+       type: NS
+       value: ns1.yourdomain.example.
+     - name: ns1
+       type: A
+       value: 203.0.113.1
      - name: www
        type: A
        value: 203.0.113.10
@@ -502,8 +529,8 @@ Subcommands:
   (first contact); unless chain validation is disabled, the KSK must
   match a DS record at the real parent zone. Once this succeeds, the ZSK
   it registered is what every subsequent `publish-zone` push
-  authenticates and signs with — the KSK isn't needed again unless it's
-  rolled over (`sazuctl rotate-key -role ksk`).
+  authenticates and signs with. The KSK is then needed only to change the
+  zone's keys or contact and for `renew-keys`.
 * `sazuctl publish-zone -zone <zone> -zsk-key <path> -zonefile <path> [-previous-serial N] [-keep-serial] [-denial-of-existence nsec3|nsec] [-nsec3-iterations N] [-nsec3-salt HEX] [-nsec3-opt-out] [-target host:port|url]` —
   build, sign, and (optionally) send a zone's **complete, authoritative
   content**: every record in a BIND-format zone file. Authenticated and
@@ -530,6 +557,11 @@ Subcommands:
   is a fresh, full replacement of the zone's entire content — there is
   no partial/differential update command; see
   [`docs/SAZU-DIFFUPDATES.md`](docs/SAZU-DIFFUPDATES.md) for why.
+* `sazuctl renew-keys -zone <zone> -ksk-key <path> -target host:port|url [-validity 720h]` —
+  sign the zone's DNSKEY RRset again, unchanged, with the KSK. Do this before
+  the previous signature expires (30 days after `publish-trust` or the last
+  key change, unless `-validity` said otherwise): `publish-zone` can't,
+  since it doesn't have the KSK.
 * `sazuctl contact -zone <zone> -key <path> [-address mailto:you@example.org]... [-clear] [-target host:port|url]` —
   register (or, with `-clear`, remove) the zone's §11.4 contact address(es):
   where `sazu-watchd`'s alerts get sent. `-key` must be the zone's
@@ -554,14 +586,17 @@ Subcommands:
 * `sazuctl retire-zsk -zone <zone> -ksk-key <path> -zsk-key <path> -target host:port|url` —
   the reverse: remove a previously registered ZSK. `-zsk-key` must already
   exist (never generated here). `-target` is required for the same reason
-  as `add-zsk`.
+  as `add-zsk`. Refused while the served content is signed by that ZSK,
+  since it would stop validating: publish with another registered ZSK first,
+  or pass `-force` for a stolen key.
 * `sazuctl rotate-key -zone <zone> [-role ksk|zsk] ...` — the decision-support
   entry point for rotating *some* key when you're not sure which kind. Run
   with no `-role` at all, it makes no change and instead explains the
   ZSK-vs-KSK tradeoff (and, if you already have a ZSK, names its key tag) —
   see `sazuctl rotate-key -zone <zone> -current-zsk-key <path to your existing ZSK>`
-  for a concrete example. Re-run with `-role zsk` (registers a new ZSK, then
-  retires the old one — needs `-key`, `-current-zsk-key`, `-new-zsk-key`) or
+  for a concrete example. Re-run with `-role zsk` (needs `-key`, `-current-zsk-key`, `-new-zsk-key`: the first
+  run registers the new ZSK and prints what to do next, the second retires
+  the old one) or
   `-role ksk` (performs an ordinary §8.2 KSK rollover — needs `-key`,
   `-new-key` — printing a reminder that this always requires a new DS
   record at your registrar). `-target` is required for either role, for
@@ -584,14 +619,14 @@ Subcommands:
   nothing left over to conflict with it.
 
 Every control change — `publish-trust`, `add-zsk`, `retire-zsk`,
-`rotate-key`, `contact`, `decommission-zone`, and a zone's first
+`renew-keys`, `rotate-key`, `cancel-rollover`, `contact`, `decommission-zone`, and a zone's first
 `publish-zone` — carries the zone's current version (see
 [Replay protection](#replay-protection)), read from `-target`. Where a
 command can sign without `-target`, pass `-zone-version N` instead
 (`dig TXT _sazu-version.<zone>` shows it); `publish-trust` for a zone
 the server has never seen defaults to `0`.
 
-Every subcommand *other than* `add-zsk`, `retire-zsk`, and `rotate-key`
+Every subcommand *other than* `add-zsk`, `retire-zsk`, `renew-keys` and `rotate-key`
 run without `-target` just prints the signed wire bytes and self-verifies
 — safe to run with nothing listening yet.
 
@@ -644,6 +679,12 @@ soa:
   expire: 604800
   minttl: 3600
 records:
+  - name: "@"
+    type: NS
+    value: ns1.yourdomain.example.
+  - name: ns1
+    type: A
+    value: 203.0.113.1
   - name: www
     type: A
     value: 203.0.113.10
@@ -697,14 +738,15 @@ when any of them needs attention:
   zone's current KSK (see [Key rollover](#key-rollover)) alerts the
   contact at once, first pass included: if the owner didn't start it,
   the hold-down is their time to run `sazuctl cancel-rollover`. A
+  rollover to yet another key in its place alerts again. A
   recovery follows once it completes or is cancelled.
 * **Signature expiry** -- this server never re-signs anything, so a zone
   whose owner's automation stops pushing goes bogus for validating
   resolvers the moment its earliest RRSIG expires, with no symptom on
   the server itself. The daemon warns the zone's contact once that
   expiration is within `-expiry-warning` (default 7 days) -- right away,
-  even on its first pass -- and sends a recovery once a fresh push
-  moves it out again.
+  even on its first pass -- and sends a recovery once a fresh push, or
+  `sazuctl renew-keys` for the DNSKEY RRset's signature, moves it out again.
 * **ZSK presence** -- for each zone with at least one registered ZSK, an
   ordinary DNS query confirms it's still actually present in what the zone
   is currently serving, compared against what this server's own database
@@ -747,8 +789,8 @@ followed, and no HTTP proxy from the environment is used.
 owner is trusted.
 
 `-trust-anchor FILE` takes the same root trust anchor file as the
-plugin's `trust_anchor` directive; keep the two pointed at the same,
-maintained file.
+plugin's `trust_anchor` directive, and reads it again for every check too; keep the
+two pointed at the same, maintained file.
 
 Pass `-once` to run a single check pass and exit, instead of looping
 forever -- useful for confirming the daemon can actually reach and parse
@@ -825,8 +867,8 @@ server ever anchors to a parent DS record, the only key allowed to sign
 the zone's DNSKEY RRset or change its key set or contact, and the one
 `rotate-key -role ksk` rotates. `sazuctl publish-trust` generates it together with a **ZSK**
 (zone-signing key) at onboarding, always, and that pairing is the whole
-point: the KSK proves the chain of trust once and is then set aside,
-while the ZSK is what authenticates and signs every routine
+point: the KSK proves the chain of trust and is then set aside until the
+keys change or their signature needs renewing (`renew-keys`), while the ZSK is what authenticates and signs every routine
 `publish-zone` push from then on — an automation box running
 `publish-zone` on a schedule never needs to hold the KSK at all. Rolling
 the KSK over never invalidates an existing ZSK (see `KeyRegistry.PinKSK`),
@@ -845,7 +887,9 @@ chain-of-trust network walk, no registrar interaction at all**, since a
 ZSK is never DS-anchored; it's trusted purely because an already-trusted
 key vouched for it. Retire a ZSK the same way, in reverse (`sazuctl
 retire-zsk`) — useful after a suspected compromise, or just to replace
-one on your own schedule with no registrar step whatsoever:
+one on your own schedule with no registrar step whatsoever. Publish the
+zone signed by the other ZSK first, or its content stops validating
+(`retire-zsk` checks this):
 
 ```
 ./sazuctl retire-zsk -zone yourdomain.example -ksk-key client.private \
@@ -855,8 +899,8 @@ one on your own schedule with no registrar step whatsoever:
 Not sure which key you actually want to rotate? `sazuctl rotate-key
 -zone yourdomain.example` (no `-role`) explains the tradeoff and tells
 you exactly which flags to add for whichever you pick (`-role zsk`
-registers a replacement and retires the old one in one command; `-role
-ksk` performs the rollover above).
+registers a replacement and, run again after you published with it,
+retires the old one; `-role ksk` performs the rollover above).
 
 ## Known limitations
 
@@ -865,12 +909,18 @@ a real-world test isn't mistaken for a production trial run:
 
 * **In-memory only if `db` is omitted.** Persistence via `db PATH` (SQLite)
   is available and tested; without it, restarting the server loses every
-  onboarded zone and pinned key.
+  onboarded zone and pinned key, and also the versions and pending
+  rollovers that replay protection and the hold-down rest on. The server
+  logs a warning; use it for testing only.
+* **Quotas and half-received segmented pushes are never persisted.** They
+  start afresh after a restart; `publish-zone` has to be run again.
+* **No ED448.** The specification makes it optional, and the DNS library
+  can't verify it, so such keys are refused.
 * **Onboarding is two round trips, not one.** `publish-trust` establishes
   the KSK/ZSK trust relationship and `publish-zone` pushes content
   separately — a zone is briefly "trusted but empty" in between,
   answering only its DNSKEY RRset (which `add-zsk`/`retire-zsk`/
-  `rotate-key` read) and NXDOMAIN for everything else. This is a deliberate consequence of
+  `rotate-key` read) and SERVFAIL for everything else. This is a deliberate consequence of
   keeping trust establishment and content genuinely separate (see
   keys.go's `KeyRole` doc comment); it's never a problem in practice
   since nothing serves traffic in that window anyway.

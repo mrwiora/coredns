@@ -22,6 +22,7 @@ import (
 // human-readable reason -- or (dns.RcodeSuccess, "", nil) if every
 // prerequisite holds.
 func EvaluatePrerequisites(zone *ZoneData, prereqs []dns.RR, zclass uint16) (int, string, error) {
+	var valueDependent []dns.RR
 	for _, rr := range prereqs {
 		h := rr.Header()
 		switch {
@@ -46,33 +47,48 @@ func EvaluatePrerequisites(zone *ZoneData, prereqs []dns.RR, zclass uint16) (int
 				return dns.RcodeYXRrset, "", fmt.Errorf("rrset %s/%s exists but must not", h.Name, dns.TypeToString[h.Rrtype])
 			}
 		case h.Class == zclass:
-			// §2.4.2 RRset exists (value-dependent) -- the SOA-serial
-			// staleness guard (BuildFullZonePush's previousSOA parameter)
-			// uses exactly this form, always against the apex SOA, which
-			// is what lets this branch tell that specific, common case
-			// apart from a generic value-dependent prerequisite against
-			// some other RRset.
-			existing := zone.Lookup(h.Name, h.Rrtype)
-			matched := false
-			for _, e := range existing {
-				if rrEqualContent(e, rr) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				status := ""
-				if h.Rrtype == dns.TypeSOA {
-					status = statusErrStaleSerial
-				}
-				return dns.RcodeNXRrset, status, fmt.Errorf(
-					"rrset %s/%s does not currently match the required value (stale push?)", h.Name, dns.TypeToString[h.Rrtype])
-			}
+			// §2.4.2 RRset exists (value-dependent): checked below, once
+			// all records of each RRset are known.
+			valueDependent = append(valueDependent, rr)
 		default:
 			return dns.RcodeFormatError, "", fmt.Errorf("malformed prerequisite for %s", h.Name)
 		}
 	}
+	// The records given for a name and type must be exactly the RRset the
+	// zone has, not a part of it (RFC 2136 §3.2.3).
+	for _, want := range groupRRsets(valueDependent) {
+		h := want[0].Header()
+		if !sameRRset(want, zone.Lookup(h.Name, h.Rrtype)) {
+			status := ""
+			if h.Rrtype == dns.TypeSOA {
+				status = statusErrStaleSerial
+			}
+			return dns.RcodeNXRrset, status, fmt.Errorf(
+				"rrset %s/%s does not currently match the required value (stale push?)", h.Name, dns.TypeToString[h.Rrtype])
+		}
+	}
 	return dns.RcodeSuccess, "", nil
+}
+
+// sameRRset reports whether a and b hold the same records, ignoring order,
+// TTL, class and duplicates.
+func sameRRset(a, b []dns.RR) bool {
+	subset := func(x, y []dns.RR) bool {
+		for _, rx := range x {
+			found := false
+			for _, ry := range y {
+				if rrEqualContent(rx, ry) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return subset(a, b) && subset(b, a)
 }
 
 // ApplyUpdateOps applies RFC 2136 §2.5's four update forms to zone, in

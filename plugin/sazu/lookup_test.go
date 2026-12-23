@@ -55,9 +55,9 @@ func newLookupFixture(t *testing.T, nsec3 bool) *lookupFixture {
 	soa.Minttl = 600 // below the SOA TTL, so RFC 2308/9077 TTLs are visible
 	var m *dns.Msg
 	if nsec3 {
-		m, err = BuildFullZonePushNSEC3("example.org.", soa, lookupZoneRecords(), key, priv, nil, NSEC3Options{})
+		m, err = buildFullZonePushNSEC3NS("example.org.", soa, lookupZoneRecords(), key, priv, nil, NSEC3Options{})
 	} else {
-		m, err = BuildFullZonePush("example.org.", soa, lookupZoneRecords(), key, priv, nil)
+		m, err = buildFullZonePushNS("example.org.", soa, lookupZoneRecords(), key, priv, nil)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +350,7 @@ func TestLookupDSAnsweredFromParentWhenBothHosted(t *testing.T) {
 		Ns:  "ns.example.net.", Mbox: "hostmaster.sec.example.org.", Serial: 1, Refresh: 3600, Retry: 900, Expire: 604800, Minttl: 300,
 	}
 	www := &dns.A{Hdr: dns.RR_Header{Name: "www.sec.example.org.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.9")}
-	m, err := BuildFullZonePush("sec.example.org.", soa, []dns.RR{www}, childKey, childPriv, nil)
+	m, err := buildFullZonePushNS("sec.example.org.", soa, []dns.RR{www}, childKey, childPriv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestLookupTruncatesOverUDP(t *testing.T) {
 	for i := range 60 {
 		rrs = append(rrs, &dns.A{Hdr: dns.RR_Header{Name: "big.example.org.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.IPv4(192, 0, 2, byte(i))})
 	}
-	m, err := BuildFullZonePush("example.org.", testSOA(1), rrs, key, priv, nil)
+	m, err := buildFullZonePushNS("example.org.", testSOA(1), rrs, key, priv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestContentPushBreakingZoneRulesIsRefused(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m, err := BuildFullZonePush("example.org.", testSOA(1), rrs, key, priv, nil)
+			m, err := buildFullZonePushNS("example.org.", testSOA(1), rrs, key, priv, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

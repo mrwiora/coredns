@@ -41,6 +41,7 @@ func startTestServer(t *testing.T) string {
 		// then also prove every sazuctl command that needs a version
 		// prerequisite actually sends the right one.
 		Versions: sazu.NewVersionRegistry(),
+		Segments: sazu.NewSegmentStore(sazu.DefaultMaxZoneSize),
 		// Hold-down on, as setup.go defaults it: rotate-key -role ksk
 		// must then get through by co-signing with the old KSK.
 		Pending:          sazu.NewPendingRollovers(),
@@ -164,6 +165,7 @@ func writeZoneFileWithRecords(t *testing.T, zone string, serial uint32, records 
 	path := filepath.Join(t.TempDir(), "zone.txt")
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "%s 3600 IN SOA ns1.%s hostmaster.%s %d 3600 900 604800 3600\n", zone, zone, zone, serial)
+	fmt.Fprintf(&buf, "%s 3600 IN NS ns1.example.net.\n", zone)
 	for _, r := range records {
 		buf.WriteString(r)
 		buf.WriteString("\n")
@@ -542,7 +544,12 @@ func TestE2EZSKFullLifecycle(t *testing.T) {
 		t.Fatalf("expected some RRSIG(DNSKEY) to validate against the complete 3-key served set after a second add-zsk")
 	}
 
-	if err := runRetireZSK([]string{"-zone", zone, "-ksk-key", kskPath, "-zsk-key", zskPath, "-target", addr}); err != nil {
+	// The first ZSK signed what is served: retiring it now would make the
+	// zone bogus, so that needs -force.
+	if err := runRetireZSK([]string{"-zone", zone, "-ksk-key", kskPath, "-zsk-key", zskPath, "-target", addr}); err == nil || !strings.Contains(err.Error(), "-force") {
+		t.Fatalf("expected retire-zsk of the ZSK in use to be refused, got %v", err)
+	}
+	if err := runRetireZSK([]string{"-zone", zone, "-ksk-key", kskPath, "-zsk-key", zskPath, "-target", addr, "-force"}); err != nil {
 		t.Fatalf("retire-zsk: %v", err)
 	}
 
@@ -620,6 +627,19 @@ func TestE2ERotateKeyZSKRoleRegistersThenRetires(t *testing.T) {
 		"-target", addr,
 	}); err != nil {
 		t.Fatalf("rotate-key -role zsk: %v", err)
+	}
+
+	// The old key signed what is served, so it must still be registered.
+	rotated := writeZoneFileWithRecords(t, zone, 1, "www."+zone+" 300 IN A 203.0.113.10")
+	if err := runPublishZone([]string{"-zone", zone, "-zsk-key", newZSKPath, "-zonefile", rotated, "-target", addr}); err != nil {
+		t.Fatalf("publish-zone with the new ZSK between the two runs: %v", err)
+	}
+	if err := runRotateKey([]string{
+		"-zone", zone, "-role", "zsk",
+		"-key", kskPath, "-current-zsk-key", oldZSKPath, "-new-zsk-key", newZSKPath,
+		"-target", addr,
+	}); err != nil {
+		t.Fatalf("rotate-key -role zsk, second run: %v", err)
 	}
 
 	shouldFail := writeZoneFileWithRecords(t, zone, 1,
@@ -784,5 +804,61 @@ func TestE2ELostOldKeyRolloverIsHeldAndCanBeCancelled(t *testing.T) {
 	// The original KSK still manages the zone.
 	if err := runContact([]string{"-zone", zone, "-key", kskPath, "-address", "mailto:ops@example.org", "-target", addr}); err != nil {
 		t.Fatalf("contact with the original KSK after cancelling: %v", err)
+	}
+}
+
+// TestE2ERenewKeys: renew-keys replaces the KSK's signature over the DNSKEY
+// RRset, and nothing else.
+func TestE2ERenewKeys(t *testing.T) {
+	addr := startTestServer(t)
+	zone := "e2e-renew.example."
+	dir := t.TempDir()
+	kskPath, zskPath := filepath.Join(dir, "ksk.private"), filepath.Join(dir, "zsk.private")
+	if err := runPublishTrust([]string{"-zone", zone, "-key", kskPath, "-zsk-key", zskPath, "-target", addr}); err != nil {
+		t.Fatalf("publish-trust: %v", err)
+	}
+	keysBefore, _ := queryDNSKEYWithRRSIG(t, addr, zone)
+	before, ok := keySignatureExpiry(addr, zone)
+	if !ok {
+		t.Fatal("no RRSIG(DNSKEY) served")
+	}
+	if err := runRenewKeys([]string{"-zone", zone, "-ksk-key", kskPath, "-target", addr, "-validity", "2160h"}); err != nil {
+		t.Fatalf("renew-keys: %v", err)
+	}
+	after, _ := keySignatureExpiry(addr, zone)
+	if after.Sub(before) < 50*24*time.Hour {
+		t.Fatalf("expected a signature valid for 90 days, expiry went from %s to %s", before, after)
+	}
+	keysAfter, sigs := queryDNSKEYWithRRSIG(t, addr, zone)
+	if len(keysAfter) != len(keysBefore) || !anyRRSIGValidates(sigs, keysAfter) {
+		t.Fatalf("expected the same, validly signed DNSKEY set, got %+v", keysAfter)
+	}
+	// The ZSK can't.
+	if err := runRenewKeys([]string{"-zone", zone, "-ksk-key", zskPath, "-target", addr}); err == nil {
+		t.Fatal("expected renew-keys with a key that isn't the KSK to fail")
+	}
+}
+
+// TestE2EPublishLargeZone: a zone that doesn't fit one DNS message is sent in
+// segments and appears as a whole.
+func TestE2EPublishLargeZone(t *testing.T) {
+	addr := startTestServer(t)
+	zone := "e2e-large.example."
+	dir := t.TempDir()
+	kskPath, zskPath := filepath.Join(dir, "ksk.private"), filepath.Join(dir, "zsk.private")
+	if err := runPublishTrust([]string{"-zone", zone, "-key", kskPath, "-zsk-key", zskPath, "-target", addr}); err != nil {
+		t.Fatalf("publish-trust: %v", err)
+	}
+	var recs []string
+	for i := range 700 {
+		recs = append(recs, fmt.Sprintf("host%d.%s 300 IN A 192.0.2.%d", i, zone, i%250+1))
+	}
+	if err := runPublishZone([]string{"-zone", zone, "-zsk-key", zskPath, "-zonefile", writeZoneFileWithRecords(t, zone, 1, recs...), "-target", addr}); err != nil {
+		t.Fatalf("publish-zone: %v", err)
+	}
+	for _, name := range []string{"host0.", "host350.", "host699."} {
+		if len(queryA(t, addr, name+zone)) != 1 {
+			t.Fatalf("%s%s is not served", name, zone)
+		}
 	}
 }

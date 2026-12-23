@@ -2,8 +2,10 @@ package sazu
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/miekg/dns"
 )
@@ -22,6 +24,46 @@ type ZoneData struct {
 	mu     sync.RWMutex
 	soa    *dns.SOA
 	rrsets map[string]map[uint16][]dns.RR
+
+	// index is derived from rrsets on first use after a change.
+	index atomic.Pointer[zoneIndex]
+}
+
+// zoneIndex is what answering needs to know about a zone as a whole.
+type zoneIndex struct {
+	names       map[string]bool // every existing name, empty non-terminals included
+	nsecOwners  []string        // owners of the NSEC chain, in canonical order
+	nsec3Hashes []string        // owner hashes of the NSEC3 chain, in hash order
+}
+
+// indexLocked returns z's index, building it if a change dropped it. The
+// caller holds z.mu, for reading at least.
+func (z *ZoneData) indexLocked() *zoneIndex {
+	if idx := z.index.Load(); idx != nil {
+		return idx
+	}
+	idx := &zoneIndex{names: map[string]bool{z.Origin: true}}
+	for owner, byType := range z.rrsets {
+		if len(byType[dns.TypeNSEC]) > 0 {
+			idx.nsecOwners = append(idx.nsecOwners, owner)
+		}
+		if len(byType[dns.TypeNSEC3]) > 0 {
+			hash, _, _ := strings.Cut(owner, ".")
+			idx.nsec3Hashes = append(idx.nsec3Hashes, hash)
+		}
+		if !hasRealRecords(byType) || !dns.IsSubDomain(z.Origin, owner) {
+			continue
+		}
+		for n := owner; !idx.names[n]; {
+			idx.names[n] = true
+			i, _ := dns.NextLabel(n, 0)
+			n = n[i:]
+		}
+	}
+	SortNamesCanonically(idx.nsecOwners)
+	sort.Strings(idx.nsec3Hashes)
+	z.index.Store(idx)
+	return idx
 }
 
 // NewZoneData returns an empty zone for origin with no SOA yet -- callers
@@ -118,6 +160,7 @@ func (z *ZoneData) Insert(rr dns.RR) {
 }
 
 func (z *ZoneData) insertLocked(rr dns.RR) {
+	z.index.Store(nil)
 	if soa, ok := rr.(*dns.SOA); ok && strings.EqualFold(rr.Header().Name, z.Origin) {
 		z.soa = dns.Copy(soa).(*dns.SOA)
 		return
@@ -192,6 +235,7 @@ func (z *ZoneData) DeleteRRset(name string, rtype uint16) {
 }
 
 func (z *ZoneData) deleteRRsetLocked(name string, rtype uint16) {
+	z.index.Store(nil)
 	name = strings.ToLower(name)
 	if rtype == dns.TypeSOA && name == z.Origin {
 		return // a zone's SOA is never removable this way, only replaced
@@ -211,6 +255,7 @@ func (z *ZoneData) DeleteName(name string) {
 }
 
 func (z *ZoneData) deleteNameLocked(name string) {
+	z.index.Store(nil)
 	name = strings.ToLower(name)
 	if name == z.Origin {
 		return
@@ -227,6 +272,7 @@ func (z *ZoneData) DeleteRR(rr dns.RR) {
 }
 
 func (z *ZoneData) deleteRRLocked(rr dns.RR) {
+	z.index.Store(nil)
 	name := strings.ToLower(rr.Header().Name)
 	byType, ok := z.rrsets[name]
 	if !ok {
@@ -255,6 +301,7 @@ func (z *ZoneData) PurgeContent() {
 }
 
 func (z *ZoneData) purgeContentLocked() {
+	z.index.Store(nil)
 	for name, byType := range z.rrsets {
 		isApex := name == z.Origin
 		for rtype := range byType {
@@ -422,20 +469,18 @@ func (s *Store) DeleteZone(origin string) {
 func (s *Store) FindZoneForName(name string) (origin string, zone *ZoneData, ok bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var best string
-	var bestZone *ZoneData
-	for candidate, z := range s.zones {
-		if z.SOA() == nil && len(z.Lookup(candidate, dns.TypeDNSKEY)) == 0 {
-			continue
+	for n := strings.ToLower(dns.Fqdn(name)); ; {
+		if z, ok := s.zones[n]; ok && (z.SOA() != nil || len(z.Lookup(n, dns.TypeDNSKEY)) > 0) {
+			return n, z, true
 		}
-		if dns.IsSubDomain(candidate, name) && len(candidate) > len(best) {
-			best, bestZone = candidate, z
+		if n == "." {
+			return "", nil, false
+		}
+		i, _ := dns.NextLabel(n, 0)
+		if n = n[i:]; n == "" {
+			n = "."
 		}
 	}
-	if bestZone == nil {
-		return "", nil, false
-	}
-	return best, bestZone, true
 }
 
 // addsApexDNSKEYSig reports whether ops adds an RRSIG over origin's

@@ -71,7 +71,7 @@ func TestBuildFullZonePushShapesPrerequisiteAndUpdateSections(t *testing.T) {
 
 	previousSOA := *soa
 	previousSOA.Serial-- // simulate "what the client last saw published"
-	m, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, &previousSOA)
+	m, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, &previousSOA)
 	if err != nil {
 		t.Fatalf("BuildFullZonePush: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestBuildFullZonePushFirstContactHasNoPrerequisite(t *testing.T) {
 		t.Fatalf("generating key: %v", err)
 	}
 
-	m, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	m, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("BuildFullZonePush: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestBuildFullZonePushAcceptsHandBuiltRecords(t *testing.T) {
 	soa := synthesizeSOA("example.org.")
 	ns := &dns.NS{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: soa.Ns}
 
-	m, err := BuildFullZonePush("example.org.", soa, []dns.RR{ns}, key, priv, nil)
+	m, err := buildFullZonePushNS("example.org.", soa, []dns.RR{ns}, key, priv, nil)
 	if err != nil {
 		t.Fatalf("BuildFullZonePush: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestBuildFullZonePushSignsAndVerifies(t *testing.T) {
 		t.Fatalf("generating key: %v", err)
 	}
 
-	m, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	m, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("BuildFullZonePush: %v", err)
 	}

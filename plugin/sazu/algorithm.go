@@ -18,14 +18,14 @@ import "github.com/miekg/dns"
 // algorithm, but RFC 8624 downgrades it because RSA/SHA-512 signatures
 // are needlessly large for no real security benefit over RSASHA256, and
 // ECC-GOST (12) are all refused; RSASHA256 (8), ECDSAP256SHA256 (13),
-// ECDSAP384SHA384 (14), ED25519 (15, this package's own default -- see
-// key.go), and ED448 (16) are all accepted.
+// ECDSAP384SHA384 (14) and ED25519 (15, this package's own default -- see
+// key.go) are all accepted. ED448 (16) would be allowed too, but the DNS
+// library can't verify it, so a zone using it could only ever fail.
 var algorithmFloor = map[uint8]bool{
 	dns.RSASHA256:       true,
 	dns.ECDSAP256SHA256: true,
 	dns.ECDSAP384SHA384: true,
 	dns.ED25519:         true,
-	dns.ED448:           true,
 }
 
 // algorithmMeetsFloor reports whether algorithm (a DNSKEY's Algorithm

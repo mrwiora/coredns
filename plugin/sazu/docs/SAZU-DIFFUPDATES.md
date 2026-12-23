@@ -35,5 +35,7 @@ is used.
 Each alternative saves bandwidth or CPU that a full push barely spends, at
 the price of correctness risk a full push doesn't have. As long as every
 RRSIG and the SIG(0) are valid, replacing the whole zone is as safe as
-replacing one record, and simpler to reason about, test and audit. The
-trade-off changes only for zones far larger than SAZU is designed for.
+replacing one record, and simpler to reason about, test and audit. A zone
+too large for one DNS message is sent in segments, which the server applies
+as one full push (specification §5.4). The trade-off changes only for zones
+far larger than SAZU is designed for.

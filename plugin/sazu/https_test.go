@@ -100,7 +100,7 @@ func TestOnboardOverHTTPSRawWireBytes(t *testing.T) {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestContentPushOverHTTPSAfterOnboarding(t *testing.T) {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	onboard, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestContentPushOverHTTPSAfterOnboarding(t *testing.T) {
 		t.Fatalf("onboarding push rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
 
-	push, err := BuildContentPush("example.org.", testSOA(2),
+	push, err := buildContentPushNS("example.org.", testSOA(2),
 		[]dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10)), testA("mail.example.org.", net.IPv4(203, 0, 113, 20))}, key, priv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)

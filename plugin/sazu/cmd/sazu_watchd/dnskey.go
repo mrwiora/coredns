@@ -51,7 +51,7 @@ func (f liveDNSKEYFetcher) FetchServedDNSKEYTags(zone string) (map[uint16]bool, 
 	m := new(dns.Msg)
 	m.SetQuestion(zone, dns.TypeDNSKEY)
 	m.RecursionDesired = false
-	client := &dns.Client{Timeout: f.Timeout}
+	client, tcpClient := &dns.Client{Timeout: f.Timeout}, &dns.Client{Net: "tcp", Timeout: f.Timeout}
 
 	var lastErr error
 	for _, ns := range nsHosts {
@@ -62,8 +62,16 @@ func (f liveDNSKEYFetcher) FetchServedDNSKEYTags(zone string) (map[uint16]bool, 
 		}
 		for _, addr := range addrs {
 			resp, _, err := client.Exchange(m, net.JoinHostPort(addr, "53"))
+			if err == nil && resp.Truncated {
+				resp, _, err = tcpClient.Exchange(m, net.JoinHostPort(addr, "53"))
+			}
 			if err != nil {
 				lastErr = err
+				continue
+			}
+			if resp.Rcode != dns.RcodeSuccess {
+				// Says nothing about which keys the zone has.
+				lastErr = fmt.Errorf("%s answered %s", ns.Host, dns.RcodeToString[resp.Rcode])
 				continue
 			}
 			tags := make(map[uint16]bool, len(resp.Answer))

@@ -44,41 +44,29 @@ func BuildDecommissionOp(zone string) *dns.TXT {
 	}
 }
 
-// splitDecommissionOps separates ops into the zone-content ops the rest
-// of this package already knows how to handle and whether a decommission
-// directive for zone is present. At most one is meaningful per push,
-// and it may not be mixed with anything else -- content, a DNSKEY, a
-// contact directive -- in the same transaction: decommissioning a zone is
-// consequential enough (see handler.go's own gate requiring the KSK
-// specifically) that a push meaning to do it should do nothing else,
-// rather than leave room for "was the content also supposed to apply, or
-// was that a mistake caught by decommissioning right after" ambiguity.
+// splitDecommissionOps separates zone's decommission directive, if present,
+// from the rest of ops. That nothing else comes with it is checked by
+// checkKinds. Anything but the one TXT record (or an RRSIG over it, which
+// is dropped) at the reserved name is an error.
 func splitDecommissionOps(ops []dns.RR, zone string) (rest []dns.RR, decommission bool, err error) {
 	owner := decommissionOwnerName(zone)
 	rest = make([]dns.RR, 0, len(ops))
 	for _, rr := range ops {
 		h := rr.Header()
-		if strings.EqualFold(normalizeZone(h.Name), owner) && h.Rrtype == dns.TypeRRSIG {
-			// Mirrors splitContactOps: drop a stray RRSIG a naive client
-			// might have run this TXT through SignZoneContent to produce.
-			if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeTXT {
-				continue
-			}
-		}
-		if !strings.EqualFold(normalizeZone(h.Name), owner) || h.Rrtype != dns.TypeTXT {
+		if !strings.EqualFold(h.Name, owner) {
 			rest = append(rest, rr)
 			continue
+		}
+		if sig, ok := rr.(*dns.RRSIG); ok && h.Class == dns.ClassINET && sig.TypeCovered == dns.TypeTXT {
+			continue
+		}
+		if _, ok := rr.(*dns.TXT); !ok || h.Class != dns.ClassINET || h.Rdlength == 0 {
+			return nil, false, fmt.Errorf("malformed decommission directive")
 		}
 		if decommission {
 			return nil, false, fmt.Errorf("more than one decommission directive in update")
 		}
-		if h.Class != dns.ClassINET || h.Rdlength == 0 {
-			return nil, false, fmt.Errorf("malformed decommission directive")
-		}
 		decommission = true
-	}
-	if decommission && len(rest) > 0 {
-		return nil, false, fmt.Errorf("a decommission directive may not be mixed with any other op in the same update")
 	}
 	return rest, decommission, nil
 }

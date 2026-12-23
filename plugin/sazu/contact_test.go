@@ -17,7 +17,7 @@ func contactTXT(zone string, class uint16, txt ...string) *dns.TXT {
 
 // asAddOps runs ops through a real Pack/Unpack round trip (via roundTrip's
 // dns.Msg-level wrapper) so each carries wire-accurate Rdlength -- the
-// property splitContactOps relies on, exactly like findCandidateKey and
+// property splitContactOps relies on, exactly like
 // containsAPEXSOA, to tell a real Add op from an RFC 2136 placeholder
 // delete-shaped one. A freshly-constructed-in-Go RR does not have this
 // unless deliberately set, unlike every op this function sees for real
@@ -84,13 +84,14 @@ func TestSplitContactOpsRejectsInvalidScheme(t *testing.T) {
 	}
 }
 
-func TestSplitContactOpsRejectsMoreThanOneDirective(t *testing.T) {
+func TestSplitContactOpsAcceptsAnRRsetOfSeveralRecords(t *testing.T) {
 	ops := asAddOps(t, []dns.RR{
 		contactTXT("example.org.", dns.ClassINET, "mailto:a@example.org"),
 		contactTXT("example.org.", dns.ClassINET, "mailto:b@example.org"),
 	})
-	if _, _, err := splitContactOps(ops, "example.org."); err == nil {
-		t.Fatalf("expected more than one contact directive in a single push to be rejected")
+	_, update, err := splitContactOps(ops, "example.org.")
+	if err != nil || len(update.Addresses) != 2 {
+		t.Fatalf("expected both records' addresses, got %+v, %v", update, err)
 	}
 }
 

@@ -103,3 +103,15 @@ by `insecure_skip_chain_validation`). That part has its own dedicated,
 network-based tests in `chain_test.go`/the package's other tests, and needs
 a real domain to test live — see the README's "Setting up your zone"
 section.
+
+## End-to-end lab test
+
+`tests/qemu-lab/labtest.yaml` runs all of it on three virtual machines with
+qemu-lab: a server, a zone owner's
+client, and a private DNSSEC-signed root with two TLDs on the real root's
+address, so the chain-of-trust walk runs unmodified. `unbound` on the client
+validates what the server serves. Build what it ships first:
+
+```
+tests/qemu-lab/build.sh
+```

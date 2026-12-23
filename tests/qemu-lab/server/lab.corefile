@@ -1,0 +1,32 @@
+(main) {
+	bind {$LAB_IP}
+	sazu . {
+		db /var/lib/sazu/sazu.db
+		trust_anchor /etc/sazu/root.ds
+		rate_limit 500 500
+		ip_rate_limit 2000
+		rollover_hold_down 60s
+	}
+	errors
+}
+
+.:53 {
+	import main
+}
+
+https://.:443 {
+	tls /etc/sazu/cert.pem /etc/sazu/key.pem
+	import main
+}
+
+# The defaults, but for a quota small enough to use up.
+.:5300 {
+	bind {$LAB_IP}
+	sazu . {
+		db /var/lib/sazu/strict.db
+		trust_anchor /etc/sazu/root.ds
+		rate_limit 2 4
+		max_zone_size 100000
+	}
+	errors
+}

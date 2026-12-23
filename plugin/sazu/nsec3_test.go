@@ -197,7 +197,7 @@ func onboardExampleOrgNSEC3(t *testing.T, addr string, opts NSEC3Options) *dns.D
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	push, err := BuildFullZonePushNSEC3("example.org.", soa, rrs, key, priv, nil, opts)
+	push, err := buildFullZonePushNSEC3NS("example.org.", soa, rrs, key, priv, nil, opts)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestPartialPushIsRefusedAndNSEC3ChainSurvives(t *testing.T) {
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
 	fullPush := func() {
 		t.Helper()
-		push, err := BuildFullZonePushNSEC3("example.org.", soa, rrs, key, priv, nil, NSEC3Options{})
+		push, err := buildFullZonePushNSEC3NS("example.org.", soa, rrs, key, priv, nil, NSEC3Options{})
 		if err != nil {
 			t.Fatalf("building full push: %v", err)
 		}

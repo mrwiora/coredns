@@ -465,7 +465,7 @@ func TestDBCommitUpdateAddsAndRetiresZSK(t *testing.T) {
 		t.Fatalf("generating ZSK: %v", err)
 	}
 	mk := &ManagedKey{DNSKEY: zsk, Role: RoleZSK, CanAuthenticateTx: true}
-	if err := db.CommitUpdate("example.org.", &KeyChange{AddZSK: mk}, nil, dns.ClassINET, nil); err != nil {
+	if err := db.CommitUpdate("example.org.", &KeyChange{AddZSKs: []*ManagedKey{mk}}, nil, dns.ClassINET, nil); err != nil {
 		t.Fatalf("AddZSK CommitUpdate: %v", err)
 	}
 
@@ -489,7 +489,7 @@ func TestDBCommitUpdateAddsAndRetiresZSK(t *testing.T) {
 	}
 
 	tag := zsk.KeyTag()
-	if err := db.CommitUpdate("example.org.", &KeyChange{RetireZSK: &tag}, nil, dns.ClassINET, nil); err != nil {
+	if err := db.CommitUpdate("example.org.", &KeyChange{RetireZSKs: []uint16{tag}}, nil, dns.ClassINET, nil); err != nil {
 		t.Fatalf("RetireZSK CommitUpdate: %v", err)
 	}
 	zk, ok, err = db.LoadZoneKeys("example.org.")
@@ -602,5 +602,22 @@ func TestDBDeleteZoneRemovesEverythingButAuditLog(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].ID != "tx-1" {
 		t.Fatalf("expected the audit-trail history to survive DeleteZone, got %+v", entries)
+	}
+}
+
+// TestDBOptionsTakeEffect: sazu-watchd reads the file while this server
+// writes it, which needs WAL mode and waiting for locks.
+func TestDBOptionsTakeEffect(t *testing.T) {
+	db := openTestDB(t)
+	var mode string
+	var timeout int
+	if err := db.sql.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.sql.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" || timeout != 5000 {
+		t.Fatalf("journal_mode=%s busy_timeout=%d, want wal and 5000", mode, timeout)
 	}
 }

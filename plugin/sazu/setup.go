@@ -1,6 +1,8 @@
 package sazu
 
 import (
+	"fmt"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -39,61 +41,35 @@ func setup(c *caddy.Controller) error {
 
 	validator := NewValidator()
 	if cfg.trustAnchorPath != "" {
-		anchors, err := LoadTrustAnchors(cfg.trustAnchorPath)
+		file, err := OpenAnchorFile(cfg.trustAnchorPath)
 		if err != nil {
 			return plugin.Error("sazu", err)
 		}
-		validator.Anchors = anchors
+		validator.AnchorFile = file
 	}
 
+	st, err := openState(c, cfg)
+	if err != nil {
+		return plugin.Error("sazu", err)
+	}
 	s := &Sazu{
 		Zones:                       cfg.zones,
 		Validator:                   validator,
 		Capture:                     capture,
 		InsecureSkipChainValidation: cfg.insecureSkipChainValidation,
-		RateLimiter:                 NewRateLimiter(cfg.fullPushesPerDay, cfg.keyManagementPushesPerDay),
-		IPRateLimiter:               NewIPRateLimiter(cfg.ipUpdatesPerMinute),
-		Versions:                    NewVersionRegistry(),
-		Pending:                     NewPendingRollovers(),
-		RolloverHoldDown:            cfg.rolloverHoldDown,
 		MaxSIG0Lifetime:             cfg.maxSIG0Lifetime,
-	}
-
-	if cfg.dbPath != "" {
-		db, err := Open(cfg.dbPath)
-		if err != nil {
-			return plugin.Error("sazu", err)
-		}
-		store, keys, contacts, err := db.LoadAll()
-		if err != nil {
-			db.Close()
-			return plugin.Error("sazu", err)
-		}
-		versions, err := db.LoadVersions()
-		if err != nil {
-			db.Close()
-			return plugin.Error("sazu", err)
-		}
-		for zone, v := range versions {
-			s.Versions.Set(zone, v)
-		}
-		pending, err := db.LoadPendingRollovers()
-		if err != nil {
-			db.Close()
-			return plugin.Error("sazu", err)
-		}
-		for zone, pr := range pending {
-			s.Pending.Set(zone, pr)
-		}
-		s.DB = db
-		s.Store = store
-		s.Keys = keys
-		s.Contacts = contacts
-		c.OnShutdown(db.Close)
-	} else {
-		s.Store = NewStore()
-		s.Keys = NewKeyRegistry()
-		s.Contacts = NewContactRegistry()
+		RolloverHoldDown:            cfg.limits.rolloverHoldDown,
+		RateLimiter:                 st.rate,
+		IPRateLimiter:               st.ip,
+		ChainLimiter:                st.chain,
+		Segments:                    st.segments,
+		Store:                       st.store,
+		Keys:                        st.keys,
+		Contacts:                    st.contacts,
+		Versions:                    st.versions,
+		Pending:                     st.pending,
+		DB:                          st.db,
+		sharedLocks:                 &st.locks,
 	}
 
 	config.AddPlugin(func(next plugin.Handler) plugin.Handler {
@@ -104,25 +80,125 @@ func setup(c *caddy.Controller) error {
 	return nil
 }
 
+// state is everything about the zones that outlives one request. Server
+// blocks with the same db -- one per transport, say -- share one state, and
+// with it the locks and limits: a push over HTTPS is served on port 53 at
+// once, and one block can't apply an update another one knows to be stale.
+type state struct {
+	limits   limits
+	store    *Store
+	keys     *KeyRegistry
+	contacts *ContactRegistry
+	versions *VersionRegistry
+	pending  *PendingRollovers
+	segments *SegmentStore
+	rate     *RateLimiter
+	ip       *IPRateLimiter
+	chain    *ChainLimiter
+	db       *DB
+	locks    zoneLocks
+}
+
+// limits are the settings blocks sharing a state have to agree on.
+type limits struct {
+	fullPushesPerDay          int
+	keyManagementPushesPerDay int
+	ipUpdatesPerMinute        int
+	rolloverHoldDown          time.Duration
+	maxZoneSize               int
+}
+
+type stateKey struct{ dbPath string }
+
+// openState returns the state for cfg: the one another block of this server
+// already opened from the same db, or a new one.
+func openState(c *caddy.Controller, cfg sazuConfig) (*state, error) {
+	key := stateKey{cfg.dbPath}
+	if cfg.dbPath != "" {
+		if abs, err := filepath.Abs(cfg.dbPath); err == nil {
+			key.dbPath = abs
+		}
+		if st, ok := c.Get(key).(*state); ok {
+			if st.limits != cfg.limits {
+				return nil, fmt.Errorf("server blocks using db %s must have the same rate_limit, ip_rate_limit, rollover_hold_down and max_zone_size", cfg.dbPath)
+			}
+			return st, nil
+		}
+	}
+
+	st := &state{
+		limits:   cfg.limits,
+		store:    NewStore(),
+		keys:     NewKeyRegistry(),
+		contacts: NewContactRegistry(),
+		versions: NewVersionRegistry(),
+		pending:  NewPendingRollovers(),
+		segments: NewSegmentStore(cfg.limits.maxZoneSize),
+		rate:     NewRateLimiter(cfg.limits.fullPushesPerDay, cfg.limits.keyManagementPushesPerDay),
+		ip:       NewIPRateLimiter(cfg.limits.ipUpdatesPerMinute),
+		chain:    NewChainLimiter(DefaultChainAttemptsPerHour),
+	}
+	if cfg.dbPath == "" {
+		// §6.3 and §8.2 need versions and pending rollovers to survive a
+		// restart; without them, old control messages could apply again.
+		log.Warning("no db configured: zones, keys and versions are lost on restart, use this for testing only")
+		return st, nil
+	}
+
+	db, err := Open(cfg.dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.load(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	c.OnShutdown(db.Close)
+	c.Set(key, st)
+	return st, nil
+}
+
+func (st *state) load(db *DB) (err error) {
+	st.db = db
+	if st.store, st.keys, st.contacts, err = db.LoadAll(); err != nil {
+		return err
+	}
+	versions, err := db.LoadVersions()
+	if err != nil {
+		return err
+	}
+	for zone, v := range versions {
+		st.versions.Set(zone, v)
+	}
+	pending, err := db.LoadPendingRollovers()
+	if err != nil {
+		return err
+	}
+	for zone, pr := range pending {
+		st.pending.Set(zone, pr)
+	}
+	return nil
+}
+
 type sazuConfig struct {
 	zones                       []string
 	insecureSkipChainValidation bool
 	dbPath                      string
-	fullPushesPerDay            int
-	keyManagementPushesPerDay   int
-	ipUpdatesPerMinute          int
 	maxSIG0Lifetime             time.Duration
 	trustAnchorPath             string
-	rolloverHoldDown            time.Duration
+	limits                      limits
 }
 
 func parseSazu(c *caddy.Controller) (sazuConfig, error) {
 	cfg := sazuConfig{
-		fullPushesPerDay:          DefaultFullPushesPerDay,
-		keyManagementPushesPerDay: DefaultKeyManagementPushesPerDay,
-		ipUpdatesPerMinute:        DefaultIPUpdatesPerMinute,
-		maxSIG0Lifetime:           DefaultMaxSIG0Lifetime,
-		rolloverHoldDown:          DefaultRolloverHoldDown,
+		maxSIG0Lifetime: DefaultMaxSIG0Lifetime,
+		limits: limits{
+			fullPushesPerDay:          DefaultFullPushesPerDay,
+			keyManagementPushesPerDay: DefaultKeyManagementPushesPerDay,
+			ipUpdatesPerMinute:        DefaultIPUpdatesPerMinute,
+			rolloverHoldDown:          DefaultRolloverHoldDown,
+			maxZoneSize:               DefaultMaxZoneSize,
+		},
 	}
 	for c.Next() {
 		args := c.RemainingArgs()
@@ -162,8 +238,8 @@ func parseSazu(c *caddy.Controller) (sazuConfig, error) {
 				if err != nil || keyMgmt < 0 {
 					return sazuConfig{}, c.Errf("rate_limit: invalid key-management-pushes-per-day %q", args[1])
 				}
-				cfg.fullPushesPerDay = full
-				cfg.keyManagementPushesPerDay = keyMgmt
+				cfg.limits.fullPushesPerDay = full
+				cfg.limits.keyManagementPushesPerDay = keyMgmt
 			case "ip_rate_limit":
 				// §11.2: <updates-per-minute>, the global, per-source-IP
 				// flood/scan throttle -- see ipratelimit.go. Default (30)
@@ -176,7 +252,7 @@ func parseSazu(c *caddy.Controller) (sazuConfig, error) {
 				if err != nil || perMinute < 0 {
 					return sazuConfig{}, c.Errf("ip_rate_limit: invalid updates-per-minute %q", args[0])
 				}
-				cfg.ipUpdatesPerMinute = perMinute
+				cfg.limits.ipUpdatesPerMinute = perMinute
 			case "rollover_hold_down":
 				// How long a KSK rollover not co-signed by the old KSK
 				// waits -- see rollover.go. 0 disables the hold-down.
@@ -188,7 +264,18 @@ func parseSazu(c *caddy.Controller) (sazuConfig, error) {
 				if err != nil || d < 0 {
 					return sazuConfig{}, c.Errf("rollover_hold_down: invalid duration %q", args[0])
 				}
-				cfg.rolloverHoldDown = d
+				cfg.limits.rolloverHoldDown = d
+			case "max_zone_size":
+				// Bytes a segmented push may add up to -- see segment.go.
+				args := c.RemainingArgs()
+				if len(args) != 1 {
+					return sazuConfig{}, c.ArgErr()
+				}
+				n, err := strconv.Atoi(args[0])
+				if err != nil || n < 0 || n > 1<<30 {
+					return sazuConfig{}, c.Errf("max_zone_size: invalid size %q (bytes, at most 1 GiB)", args[0])
+				}
+				cfg.limits.maxZoneSize = n
 			case "trust_anchor":
 				// A file of root DS/DNSKEY trust anchors replacing the
 				// built-in ones -- see LoadTrustAnchors.

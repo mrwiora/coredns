@@ -209,7 +209,7 @@ func TestContentPushesUseTheSerialNotTheVersion(t *testing.T) {
 	preparedWire := signNow(t, withVersion(prepared, "example.org.", v), ksk, kskPriv)
 
 	push := func(serial uint32, version *uint64) *dns.Msg {
-		m, err := BuildContentPush("example.org.", testSOA(serial), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, byte(serial)))}, zsk, zskPriv, nil)
+		m, err := buildContentPushNS("example.org.", testSOA(serial), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, byte(serial)))}, zsk, zskPriv, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,7 +1,6 @@
 package sazu
 
 import (
-	"sort"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -52,8 +51,6 @@ type zoneView struct {
 	z          *ZoneData
 	do         bool
 	minimalANY bool
-
-	names map[string]bool // every existing name, empty non-terminals included (lazy)
 }
 
 func (v *zoneView) answer(qname string, qtype uint16) Answer {
@@ -74,7 +71,16 @@ func (v *zoneView) answer(qname string, qtype uint16) Answer {
 		// DNAME at a proper ancestor of qname (RFC 6672 §3.3).
 		if owner, dname := v.dnameAbove(qname); dname != nil {
 			res.Answer = append(res.Answer, v.withSigs(owner, dns.TypeDNAME, []dns.RR{dname})...)
-			target := strings.TrimSuffix(qname, owner) + strings.ToLower(dname.Target)
+			// The substitution can exceed the length of a name (RFC 6672
+			// §2.2); below a DNAME to the root it is just the prefix.
+			target := strings.TrimSuffix(qname, owner)
+			if dname.Target != "." {
+				target += strings.ToLower(dname.Target)
+			}
+			if _, valid := dns.IsDomainName(target); !valid {
+				res.Rcode = dns.RcodeYXDomain
+				return res
+			}
 			res.Answer = append(res.Answer, &dns.CNAME{
 				Hdr:    dns.RR_Header{Name: qname, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: dname.Hdr.Ttl},
 				Target: target,
@@ -164,12 +170,13 @@ func (v *zoneView) negative(res *Answer) {
 }
 
 // referral fills res with a referral to the child zone at cut: not
-// authoritative, the NS RRset in the authority section with the DS RRset
+// authoritative (unless a CNAME or DNAME of this zone led here: the AA bit
+// is about the answer section, RFC 1035 §4.1.1), the NS RRset in the authority section with the DS RRset
 // (or, without one, the proof that there is none) when DNSSEC is asked
 // for, and in-zone glue addresses in the additional section (RFC 1034
 // §4.3.2, RFC 4035 §3.1.4, RFC 9471).
 func (v *zoneView) referral(res *Answer, cut string) {
-	res.Authoritative = false
+	res.Authoritative = len(res.Answer) > 0
 	ns := v.rrset(cut, dns.TypeNS)
 	res.Ns = append(res.Ns, ns...)
 	if v.do {
@@ -322,29 +329,7 @@ func (v *zoneView) synthesize(qname, wildcard string, qtype uint16, rrs []dns.RR
 
 // exists reports whether name exists in the zone: it owns records, or is
 // an empty non-terminal above names that do (RFC 4592 §2.2.2).
-func (v *zoneView) exists(name string) bool {
-	if v.names == nil {
-		v.names = make(map[string]bool)
-		v.names[v.z.Origin] = true
-		for owner, byType := range v.z.rrsets {
-			if !hasRealRecords(byType) {
-				continue
-			}
-			for n := owner; dns.IsSubDomain(v.z.Origin, n); {
-				if v.names[n] && n != owner {
-					break
-				}
-				v.names[n] = true
-				if n == v.z.Origin {
-					break
-				}
-				i, _ := dns.NextLabel(n, 0)
-				n = n[i:]
-			}
-		}
-	}
-	return v.names[name]
-}
+func (v *zoneView) exists(name string) bool { return v.z.indexLocked().names[name] }
 
 // hasRealRecords reports whether a name's RRsets are anything but NSEC3
 // records and their signatures -- NSEC3 owners are hashes, not names of
@@ -392,31 +377,9 @@ func (v *zoneView) nsec3Param() *dns.NSEC3PARAM {
 	return nil
 }
 
-// nsecOwners returns the owners of the zone's NSEC chain in canonical
-// order.
-func (v *zoneView) nsecOwners() []string {
-	var owners []string
-	for name, byType := range v.z.rrsets {
-		if len(byType[dns.TypeNSEC]) > 0 {
-			owners = append(owners, name)
-		}
-	}
-	SortNamesCanonically(owners)
-	return owners
-}
+func (v *zoneView) nsecOwners() []string { return v.z.indexLocked().nsecOwners }
 
-// nsec3Hashes returns the owner hashes of the zone's NSEC3 chain in hash
-// order.
-func (v *zoneView) nsec3Hashes() []string {
-	var hashes []string
-	for name, byType := range v.z.rrsets {
-		if len(byType[dns.TypeNSEC3]) > 0 {
-			hashes = append(hashes, strings.ToLower(strings.SplitN(name, ".", 2)[0]))
-		}
-	}
-	sort.Strings(hashes)
-	return hashes
-}
+func (v *zoneView) nsec3Hashes() []string { return v.z.indexLocked().nsec3Hashes }
 
 // proof collects NSEC/NSEC3 records with their RRSIGs, each owner once.
 type proof struct {
@@ -470,10 +433,32 @@ func (v *zoneView) nodataProof(qname string) []dns.RR {
 	p := v.newProof()
 	if param := v.nsec3Param(); param != nil {
 		p.nsec3Match(qname, param)
+		if len(p.out) == 0 {
+			// Left out of an opt-out chain: prove the closest encloser
+			// that is in it, and that the span below it is opted out
+			// (RFC 5155 §7.2.4, §7.2.7).
+			ce := v.provableEncloser(qname, param)
+			p.nsec3Match(ce, param)
+			p.nsec3Cover(NextCloserName(qname, ce), param, v.nsec3Hashes())
+		}
 		return p.out
 	}
 	p.nsecMatchOrCover(qname, v.nsecOwners())
 	return p.out
+}
+
+// provableEncloser returns name, or its closest ancestor, that has an
+// NSEC3: the "closest provable encloser" of RFC 5155 §7.2.1. It differs from
+// the closest encloser only for names an opt-out chain leaves out.
+func (v *zoneView) provableEncloser(name string, param *dns.NSEC3PARAM) string {
+	for n := name; n != v.z.Origin && dns.IsSubDomain(v.z.Origin, n); {
+		if len(v.z.rrsets[NSEC3Hash(n, param)+"."+v.z.Origin][dns.TypeNSEC3]) > 0 {
+			return n
+		}
+		i, _ := dns.NextLabel(n, 0)
+		n = n[i:]
+	}
+	return v.z.Origin
 }
 
 // nxdomainProof proves qname doesn't exist and no wildcard could have
@@ -482,6 +467,7 @@ func (v *zoneView) nxdomainProof(qname, ce string) []dns.RR {
 	p := v.newProof()
 	if param := v.nsec3Param(); param != nil {
 		hashes := v.nsec3Hashes()
+		ce = v.provableEncloser(ce, param)
 		p.nsec3Match(ce, param)
 		p.nsec3Cover(NextCloserName(qname, ce), param, hashes)
 		p.nsec3Cover("*."+ce, param, hashes)

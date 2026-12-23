@@ -151,9 +151,9 @@ func TestParseSazuRateLimitDefaultsAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSazu: %v", err)
 	}
-	if cfg.fullPushesPerDay != DefaultFullPushesPerDay || cfg.keyManagementPushesPerDay != DefaultKeyManagementPushesPerDay {
+	if cfg.limits.fullPushesPerDay != DefaultFullPushesPerDay || cfg.limits.keyManagementPushesPerDay != DefaultKeyManagementPushesPerDay {
 		t.Fatalf("expected default quotas (%d, %d) when rate_limit is omitted, got (%d, %d)",
-			DefaultFullPushesPerDay, DefaultKeyManagementPushesPerDay, cfg.fullPushesPerDay, cfg.keyManagementPushesPerDay)
+			DefaultFullPushesPerDay, DefaultKeyManagementPushesPerDay, cfg.limits.fullPushesPerDay, cfg.limits.keyManagementPushesPerDay)
 	}
 
 	c = caddy.NewTestController("dns", `sazu example.org. {
@@ -163,8 +163,8 @@ func TestParseSazuRateLimitDefaultsAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSazu: %v", err)
 	}
-	if cfg.fullPushesPerDay != 10 || cfg.keyManagementPushesPerDay != 100 {
-		t.Fatalf("expected overridden quotas (10, 100), got (%d, %d)", cfg.fullPushesPerDay, cfg.keyManagementPushesPerDay)
+	if cfg.limits.fullPushesPerDay != 10 || cfg.limits.keyManagementPushesPerDay != 100 {
+		t.Fatalf("expected overridden quotas (10, 100), got (%d, %d)", cfg.limits.fullPushesPerDay, cfg.limits.keyManagementPushesPerDay)
 	}
 }
 
@@ -174,9 +174,9 @@ func TestParseSazuIPRateLimitDefaultAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSazu: %v", err)
 	}
-	if cfg.ipUpdatesPerMinute != DefaultIPUpdatesPerMinute {
+	if cfg.limits.ipUpdatesPerMinute != DefaultIPUpdatesPerMinute {
 		t.Fatalf("expected the default per-IP quota (%d) when ip_rate_limit is omitted, got %d",
-			DefaultIPUpdatesPerMinute, cfg.ipUpdatesPerMinute)
+			DefaultIPUpdatesPerMinute, cfg.limits.ipUpdatesPerMinute)
 	}
 
 	c = caddy.NewTestController("dns", `sazu example.org. {
@@ -186,8 +186,8 @@ func TestParseSazuIPRateLimitDefaultAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSazu: %v", err)
 	}
-	if cfg.ipUpdatesPerMinute != 5 {
-		t.Fatalf("expected the overridden per-IP quota (5), got %d", cfg.ipUpdatesPerMinute)
+	if cfg.limits.ipUpdatesPerMinute != 5 {
+		t.Fatalf("expected the overridden per-IP quota (5), got %d", cfg.limits.ipUpdatesPerMinute)
 	}
 }
 
@@ -271,16 +271,56 @@ func TestSetupRejectsUnreadableTrustAnchorFile(t *testing.T) {
 
 func TestParseSazuRolloverHoldDown(t *testing.T) {
 	cfg, err := parseSazu(caddy.NewTestController("dns", `sazu example.org.`))
-	if err != nil || cfg.rolloverHoldDown != DefaultRolloverHoldDown {
-		t.Fatalf("expected the default hold-down, got %s (%v)", cfg.rolloverHoldDown, err)
+	if err != nil || cfg.limits.rolloverHoldDown != DefaultRolloverHoldDown {
+		t.Fatalf("expected the default hold-down, got %s (%v)", cfg.limits.rolloverHoldDown, err)
 	}
 	cfg, err = parseSazu(caddy.NewTestController("dns", "sazu example.org. {\nrollover_hold_down 0s\n}"))
-	if err != nil || cfg.rolloverHoldDown != 0 {
-		t.Fatalf("expected 0 to disable the hold-down, got %s (%v)", cfg.rolloverHoldDown, err)
+	if err != nil || cfg.limits.rolloverHoldDown != 0 {
+		t.Fatalf("expected 0 to disable the hold-down, got %s (%v)", cfg.limits.rolloverHoldDown, err)
 	}
 	for _, bad := range []string{"rollover_hold_down", "rollover_hold_down -1h", "rollover_hold_down soon"} {
 		if _, err := parseSazu(caddy.NewTestController("dns", "sazu example.org. {\n"+bad+"\n}")); err == nil {
 			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}
+
+// TestBlocksWithTheSameDBShareState: the dns:// and https:// blocks of one
+// server have to act on the same zones, versions, limits and locks.
+func TestBlocksWithTheSameDBShareState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sazu.db")
+	c := caddy.NewTestController("dns", "")
+	open := func(corefile string) (*state, error) {
+		cfg, err := parseSazu(caddy.NewTestController("dns", corefile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return openState(c, cfg)
+	}
+	a, err := open("sazu . {\ndb " + path + "\n}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.db.Close()
+	if b, err := open("sazu . {\ndb " + path + "\n}"); err != nil || b != a {
+		t.Fatalf("expected the same state for the same db, got %p and %p, %v", a, b, err)
+	}
+	if _, err := open("sazu . {\ndb " + path + "\nrate_limit 1 1\n}"); err == nil {
+		t.Fatal("expected different limits on the same db to be refused")
+	}
+	if b, err := open("sazu ."); err != nil || b == a {
+		t.Fatalf("expected a block without a db to have its own state, %v", err)
+	}
+}
+
+func TestParseMaxZoneSize(t *testing.T) {
+	cfg, err := parseSazu(caddy.NewTestController("dns", "sazu . {\nmax_zone_size 1000000\n}"))
+	if err != nil || cfg.limits.maxZoneSize != 1000000 {
+		t.Fatalf("got %+v, %v", cfg, err)
+	}
+	for _, bad := range []string{"max_zone_size", "max_zone_size -1", "max_zone_size big"} {
+		if _, err := parseSazu(caddy.NewTestController("dns", "sazu . {\n"+bad+"\n}")); err == nil {
+			t.Errorf("%q was accepted", bad)
 		}
 	}
 }

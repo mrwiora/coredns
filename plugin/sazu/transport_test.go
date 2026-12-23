@@ -174,7 +174,7 @@ func TestFirstContactOverUDPStillWorksAfterRetryOverTCP(t *testing.T) {
 		t.Fatalf("expected the UDP attempt to be refused first, got %s", dns.RcodeToString[resp.Rcode])
 	}
 
-	push, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestKeyRolloverOverUDPIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating old key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -218,13 +218,10 @@ func TestKeyRolloverOverUDPIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating new key: %v", err)
 	}
-	rollover := new(dns.Msg)
-	rollover.SetQuestion("example.org.", dns.TypeSOA)
-	rollover.Opcode = dns.OpcodeUpdate
-	rollover.Insert([]dns.RR{
-		&dns.DNSKEY{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-			Flags: newKey.Flags, Protocol: newKey.Protocol, Algorithm: newKey.Algorithm, PublicKey: newKey.PublicKey},
-	})
+	rollover, err := BuildKSKRolloverPush("example.org.", []*dns.DNSKEY{oldKey}, oldKey, newKey, newPriv)
+	if err != nil {
+		t.Fatalf("building rollover push: %v", err)
+	}
 	now = time.Now()
 	rolloverWire, err := SignUpdate(rollover, newKey, newPriv, now.Add(-time.Minute), now.Add(time.Hour))
 	if err != nil {
@@ -248,14 +245,21 @@ func TestKeyRolloverOverUDPIsRefused(t *testing.T) {
 // already-pinned zone (which never touches the chain-of-trust walk this
 // gate protects) still works over UDP exactly as before.
 func TestOrdinaryContentPushOverUDPStillWorks(t *testing.T) {
-	s := newTestSazu("example.org.")
+	s := newTestSazu("ex.")
 	addr := serveThroughRealServer(t, s)
+	// Short names, so that the push fits one plain UDP datagram.
+	shortSOA := func(serial uint32) *dns.SOA {
+		soa := testSOA(serial)
+		soa.Hdr.Name, soa.Ns, soa.Mbox = "ex.", "a.", "b."
+		return soa
+	}
+	ns := []dns.RR{&dns.NS{Hdr: dns.RR_Header{Name: "ex.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: "a."}}
 
-	key, priv, err := GenerateEd25519Key("example.org.", true)
+	key, priv, err := GenerateEd25519Key("ex.", true)
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	onboardPush, err := BuildFullZonePush("ex.", shortSOA(1), ns, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -270,7 +274,7 @@ func TestOrdinaryContentPushOverUDPStillWorks(t *testing.T) {
 
 	// Deliberately content-free (SOA and its chain only), so the whole
 	// signed push still fits one plain, EDNS-less UDP datagram.
-	push, err := BuildContentPush("example.org.", testSOA(2), nil, key, priv, nil)
+	push, err := BuildContentPush("ex.", shortSOA(2), ns, key, priv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -347,7 +351,7 @@ func TestTransportAndRateLimitRejectionsAreNotAudited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	push3, err := BuildFullZonePush("other.example.", testSOA(1), nil, key3, priv3, nil)
+	push3, err := buildFullZonePushNS("other.example.", testSOA(1), nil, key3, priv3, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}

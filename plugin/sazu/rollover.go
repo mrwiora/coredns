@@ -88,31 +88,28 @@ func (p *PendingRollovers) Clear(zone string) {
 	delete(p.pending, normalizeZone(zone))
 }
 
-// stripKSKCoSignature removes from ops every RRSIG over zone's apex
-// DNSKEY RRset made by oldKSK, reporting whether one of them verifies
-// over the DNSKEY RRset the update adds -- the old KSK's consent to a
-// rollover. Invalid ones are dropped too (they'd be refused anyway as an
-// RRSIG from a key not allowed to sign the RRset, and there's nothing
-// to gain from telling the two failures apart).
-func stripKSKCoSignature(ops []dns.RR, zone string, oldKSK *dns.DNSKEY) (rest []dns.RR, coSigned bool) {
-	added := addedDNSKEYs(ops, zone)
-	keys := make([]dns.RR, 0, len(added))
-	for _, k := range added {
-		keys = append(keys, k)
-	}
+// stripKSKCoSignature takes oldKSK's co-signature over the DNSKEY RRset the
+// update adds -- the old KSK's consent to a rollover -- out of ops, and
+// reports whether there was one. An expired one is an error. One that
+// doesn't verify stays in ops, where VerifySignedRRsetsSplit refuses it,
+// unless it turns out to be the new KSK's own and merely shares the key tag.
+func stripKSKCoSignature(ops []dns.RR, zone string, oldKSK *dns.DNSKEY) (rest []dns.RR, coSigned bool, err error) {
+	keys := toRR(addedDNSKEYs(ops, zone))
 	rest = make([]dns.RR, 0, len(ops))
 	for _, rr := range ops {
 		sig, ok := rr.(*dns.RRSIG)
-		if ok && sig.TypeCovered == dns.TypeDNSKEY && strings.EqualFold(sig.Hdr.Name, dns.Fqdn(zone)) &&
-			sig.KeyTag == oldKSK.KeyTag() && sig.Algorithm == oldKSK.Algorithm {
-			if len(keys) > 0 && sig.Verify(oldKSK, keys) == nil && sig.ValidityPeriod(time.Now()) {
-				coSigned = true
-			}
+		if !ok || sig.TypeCovered != dns.TypeDNSKEY || !strings.EqualFold(sig.Hdr.Name, dns.Fqdn(zone)) ||
+			sig.KeyTag != oldKSK.KeyTag() || sig.Algorithm != oldKSK.Algorithm ||
+			len(keys) == 0 || sig.Verify(oldKSK, keys) != nil {
+			rest = append(rest, rr)
 			continue
 		}
-		rest = append(rest, rr)
+		if !sig.ValidityPeriod(time.Now()) {
+			return nil, false, fmt.Errorf("the current KSK's co-signature: %w", errExpiredSignature)
+		}
+		coSigned = true
 	}
-	return rest, coSigned
+	return rest, coSigned, nil
 }
 
 // cancelRolloverPrefix names the reserved owner of the explicit

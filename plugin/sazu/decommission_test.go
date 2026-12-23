@@ -49,18 +49,6 @@ func TestSplitDecommissionOpsRejectsMoreThanOne(t *testing.T) {
 	}
 }
 
-func TestSplitDecommissionOpsRejectsMixingWithOtherOps(t *testing.T) {
-	op := BuildDecommissionOp("example.org.")
-	rr := testA("www.example.org.", net.IPv4(203, 0, 113, 10))
-	_, _, err := splitDecommissionOps(asAddOps(t, []dns.RR{op, rr}), "example.org.")
-	if err == nil {
-		t.Fatalf("expected an error for a decommission directive mixed with an ordinary op")
-	}
-	if !strings.Contains(err.Error(), "mixed") {
-		t.Fatalf("expected a mixed-with-another-op error, got %v", err)
-	}
-}
-
 func TestSplitDecommissionOpsDropsStrayRRSIG(t *testing.T) {
 	op := BuildDecommissionOp("example.org.")
 	sig := &dns.RRSIG{

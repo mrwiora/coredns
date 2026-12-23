@@ -191,7 +191,7 @@ func registerTestZSK(t *testing.T, db *sazu.DB, zone string) uint16 {
 	if err != nil {
 		t.Fatalf("generating ZSK: %v", err)
 	}
-	change := &sazu.KeyChange{AddZSK: &sazu.ManagedKey{DNSKEY: zsk, Role: sazu.RoleZSK, CanAuthenticateTx: true}}
+	change := &sazu.KeyChange{AddZSKs: []*sazu.ManagedKey{{DNSKEY: zsk, Role: sazu.RoleZSK, CanAuthenticateTx: true}}}
 	if err := db.CommitUpdate(zone, change, nil, dns.ClassINET, nil); err != nil {
 		t.Fatalf("registering ZSK: %v", err)
 	}
@@ -508,5 +508,75 @@ func TestCheckOnceTreatsUnreachableParentAsInconclusive(t *testing.T) {
 	}
 	if !state["example.org."].lastOK {
 		t.Fatalf("an unreachable parent must not change the last known outcome")
+	}
+}
+
+func countAlerts(t *testing.T, kind AlertKind, passes int, pass func(i int) []Alert) (n int) {
+	t.Helper()
+	for i := range passes {
+		for _, a := range pass(i) {
+			if a.Kind == kind {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// TestInconclusiveFirstPassIsNoBaseline: a zone that can't be checked at
+// first has no known state, so neither being fine nor being broken on the
+// next pass is a change to alert on; becoming broken after that is.
+func TestInconclusiveFirstPassIsNoBaseline(t *testing.T) {
+	const zone = "example.org."
+	db := openTestDB(t)
+	onboardTestZone(t, db, zone, "mailto:a@example.org")
+	unreachable, broken := error(&sazu.ChainError{Op: "query", Msg: "timeout"}), error(&sazu.ChainError{Op: "key-mismatch", Msg: "x"})
+	for _, tc := range []struct {
+		name string
+		errs []error
+		want int
+	}{
+		{"then healthy", []error{unreachable, nil, nil}, 0},
+		{"then healthy, then broken", []error{unreachable, nil, broken, broken}, 1},
+	} {
+		state := map[string]*zoneState{}
+		got := countAlerts(t, AlertChainOfTrust, len(tc.errs), func(i int) []Alert {
+			alerts, err := checkOnce(db, fakeValidator{err: map[string]error{zone: tc.errs[i]}}, fakeDNSKEYFetcher{}, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return alerts
+		})
+		if got != tc.want {
+			t.Errorf("unreachable %s: %d alerts, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestReplacedPendingRolloverIsANewAlert: the owner has to hear of every key
+// that is about to take over the zone.
+func TestReplacedPendingRolloverIsANewAlert(t *testing.T) {
+	const zone = "example.org."
+	db := openTestDB(t)
+	onboardTestZone(t, db, zone, "mailto:a@example.org")
+	state := map[string]*zoneState{}
+	got := countAlerts(t, AlertRolloverPending, 4, func(i int) []Alert {
+		if i%2 == 0 { // passes 1 and 3 see the same key as the one before
+			k, _, err := sazu.GenerateEd25519Key(zone, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetPendingRollover(zone, sazu.PendingRollover{KSK: k, RequestedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		alerts, err := checkOnce(db, fakeValidator{}, fakeDNSKEYFetcher{}, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return alerts
+	})
+	if got != 2 {
+		t.Fatalf("%d alerts for two different pending keys, want 2", got)
 	}
 }

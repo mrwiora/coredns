@@ -16,6 +16,9 @@ import (
 // unreported. Nothing is ever misreported.
 type zoneState struct {
 	lastOK bool
+	// chainKnown is false until a pass has reached a conclusive outcome,
+	// the first of which sets lastOK without an alert.
+	chainKnown bool
 
 	// chainFlips counts consecutive passes whose chain-of-trust outcome
 	// differed from lastOK; lastOK only changes -- and an alert only
@@ -39,9 +42,9 @@ type zoneState struct {
 	// checkSignatureExpiry.
 	expiring bool
 
-	// rolloverPending records whether the last pass saw a pending KSK
-	// rollover for the zone -- see checkPendingRollover.
-	rolloverPending bool
+	// pendingKey is the public key of the KSK rollover the last pass saw
+	// pending for the zone, or "" -- see checkPendingRollover.
+	pendingKey string
 }
 
 // expiryWarning is how far ahead of a zone's earliest RRSIG expiration
@@ -137,8 +140,8 @@ func checkOnce(db *sazu.DB, validator sazu.ChainValidator, dnskeys DNSKEYFetcher
 			continue
 		}
 
-		st, seen := state[zone]
-		if !seen {
+		st := state[zone]
+		if st == nil {
 			st = &zoneState{}
 			state[zone] = st
 		}
@@ -150,9 +153,9 @@ func checkOnce(db *sazu.DB, validator sazu.ChainValidator, dnskeys DNSKEYFetcher
 			// The parent (or an ancestor) couldn't be reached at all: no
 			// evidence either way, so neither an alert nor a step
 			// towards one.
-		case !seen:
+		case !st.chainKnown:
 			// First observation: baseline only, no alert -- see doc comment.
-			st.lastOK = nowOK
+			st.lastOK, st.chainKnown = nowOK, true
 		default:
 			if changed := debounced(&st.lastOK, &st.chainFlips, nowOK); changed {
 				if nowOK {
@@ -164,7 +167,7 @@ func checkOnce(db *sazu.DB, validator sazu.ChainValidator, dnskeys DNSKEYFetcher
 		}
 
 		if len(zk.ZSKs) > 0 {
-			alerts = append(alerts, checkZSKPresence(db, zone, zk, dnskeys, st, seen)...)
+			alerts = append(alerts, checkZSKPresence(db, zone, zk, dnskeys, st)...)
 		}
 		pr, isPending := pending[sazu.NormalizeZone(zone)]
 		alerts = append(alerts, checkPendingRollover(db, zone, pr, isPending, st)...)
@@ -210,18 +213,23 @@ func inconclusive(err error) bool {
 // checkPendingRollover alerts as soon as a KSK rollover becomes pending
 // for zone -- on the very first pass too, like checkSignatureExpiry: the
 // hold-down is a deadline for the zone owner to cancel an unwanted one,
-// and there's no baseline worth waiting for. It sends a recovery once
-// the rollover is no longer pending (completed or cancelled).
+// and there's no baseline worth waiting for. A rollover to another key
+// replacing the pending one is a new alert. It sends a recovery once none is
+// pending any more (completed or cancelled).
 func checkPendingRollover(db *sazu.DB, zone string, pr sazu.PendingRollover, isPending bool, st *zoneState) []Alert {
 	var alerts []Alert
+	key := ""
+	if isPending {
+		key = pr.KSK.PublicKey
+	}
 	switch {
-	case isPending && !st.rolloverPending:
+	case isPending && key != st.pendingKey:
 		alerts = append(alerts, Alert{Zone: zone, Addresses: contactAddresses(db, zone), Kind: AlertRolloverPending,
 			KeyTag: pr.KSK.KeyTag(), Expires: pr.RequestedAt})
-	case !isPending && st.rolloverPending:
+	case !isPending && st.pendingKey != "":
 		alerts = append(alerts, Alert{Zone: zone, Addresses: contactAddresses(db, zone), Kind: AlertRolloverPending, Recovered: true})
 	}
-	st.rolloverPending = isPending
+	st.pendingKey = key
 	return alerts
 }
 
@@ -257,7 +265,7 @@ func checkSignatureExpiry(db *sazu.DB, zone string, st *zoneState, now time.Time
 // state and raising no alert -- a brief inability to reach a zone's own
 // servers is not evidence a key was dropped, and misreporting one as
 // such would be strictly worse than occasionally missing a real one.
-func checkZSKPresence(db *sazu.DB, zone string, zk *sazu.ZoneKeys, dnskeys DNSKEYFetcher, st *zoneState, seenBefore bool) []Alert {
+func checkZSKPresence(db *sazu.DB, zone string, zk *sazu.ZoneKeys, dnskeys DNSKEYFetcher, st *zoneState) []Alert {
 	served, err := dnskeys.FetchServedDNSKEYTags(zone)
 	if err != nil {
 		return nil
@@ -274,9 +282,8 @@ func checkZSKPresence(db *sazu.DB, zone string, zk *sazu.ZoneKeys, dnskeys DNSKE
 		tag := zsk.KeyTag()
 		nowPresent := served[tag]
 		wasPresent, seen := st.zskPresent[tag]
-		if !seenBefore || !seen {
-			// First observation of this zone, or of this specific key
-			// tag (e.g. just registered) -- baseline only, no alert.
+		if !seen {
+			// First observation of this key tag -- baseline only.
 			st.zskPresent[tag] = nowPresent
 			continue
 		}

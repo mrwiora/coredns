@@ -14,6 +14,10 @@ $TTL 3600
         604800      ; expire
         3600 )      ; minimum
 
+; The name servers of the zone, the same ones as at your registrar.
+{{.Zone}}          IN NS ns1.{{.Zone}}
+ns1.{{.Zone}}  300 IN A  203.0.113.1
+
 www.{{.Zone}}  300 IN A  203.0.113.10
 {{.Zone}}          IN MX 10 mail.{{.Zone}}
 mail.{{.Zone}} 300 IN A  203.0.113.20

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -128,6 +129,38 @@ func LoadTrustAnchors(path string) ([]TrustAnchor, error) {
 		return nil, fmt.Errorf("%s: no trust anchors found", path)
 	}
 	return anchors, nil
+}
+
+// AnchorFile is a trust anchor file that whatever maintains it may change at
+// any time: it is read again for every use, so an update needs no restart.
+type AnchorFile struct {
+	path string
+
+	mu   sync.Mutex
+	last []TrustAnchor
+}
+
+// OpenAnchorFile returns the trust anchor file at path, which must load.
+func OpenAnchorFile(path string) (*AnchorFile, error) {
+	anchors, err := LoadTrustAnchors(path)
+	if err != nil {
+		return nil, err
+	}
+	return &AnchorFile{path: path, last: anchors}, nil
+}
+
+// Anchors returns the file's current trust anchors. If it can't be read or
+// parsed right now, those of the last time it could.
+func (f *AnchorFile) Anchors() []TrustAnchor {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	anchors, err := LoadTrustAnchors(f.path)
+	if err != nil {
+		log.Errorf("trust anchor file: %v; using the anchors it had before", err)
+		return f.last
+	}
+	f.last = anchors
+	return anchors
 }
 
 // rootAnchorsXML is the RFC 7958 §2.1 document.

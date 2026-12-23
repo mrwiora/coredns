@@ -71,7 +71,7 @@ func TestContentPushMayNotDelete(t *testing.T) {
 	s := newTestSazu("example.org.")
 	addr := serveThroughRealServer(t, s)
 	_, _, zsk, zskPriv := onboardKSKAndZSK(t, addr)
-	m, err := BuildContentPush("example.org.", testSOA(5), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}, zsk, zskPriv, nil)
+	m, err := buildContentPushNS("example.org.", testSOA(5), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

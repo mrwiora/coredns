@@ -124,13 +124,15 @@ func (r *VersionRegistry) Set(zone string, v uint64) {
 	r.versions[normalizeZone(zone)] = v
 }
 
-// versionAnswer answers a TXT (or ANY) query for a zone's version owner
-// name, if qname is one and the zone is within scope; ok is false
-// otherwise.
+// versionAnswer answers a query for a zone's version owner name, if qname
+// is one and the zone is within scope; ok is false otherwise. Types other
+// than TXT get an empty answer: the name exists, so the NXDOMAIN the zone's
+// own content would give is wrong, and a resolver that caches it would stop
+// finding the TXT record too (RFC 8020).
 func (s *Sazu) versionAnswer(r *dns.Msg) (m *dns.Msg, ok bool) {
 	q := r.Question[0]
 	name := strings.ToLower(dns.Fqdn(q.Name))
-	if !strings.HasPrefix(name, versionOwnerPrefix) || (q.Qtype != dns.TypeTXT && q.Qtype != dns.TypeANY) {
+	if !strings.HasPrefix(name, versionOwnerPrefix) {
 		return nil, false
 	}
 	zone := strings.TrimPrefix(name, versionOwnerPrefix)
@@ -140,6 +142,9 @@ func (s *Sazu) versionAnswer(r *dns.Msg) (m *dns.Msg, ok bool) {
 	m = new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
+	if q.Qtype != dns.TypeTXT && q.Qtype != dns.TypeANY {
+		return m, true
+	}
 	txt := BuildVersionPrereq(zone, s.Versions.Get(zone))
 	txt.Hdr.Name = q.Name
 	m.Answer = []dns.RR{txt}

@@ -1,0 +1,15 @@
+[Unit]
+Description=CoreDNS with the sazu plugin
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/sazu/env
+# The lab's private DNS root answers on real root and documentation addresses.
+ExecStartPre=/bin/sh -c 'for a in 198.41.0.4 203.0.113.53 203.0.113.54; do ip route replace $a/32 via $PARENT_IP; done'
+ExecStart=/usr/local/bin/coredns -conf /etc/sazu/lab.corefile
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -78,7 +78,7 @@ func TestPublishZoneAuthenticatesWithZSKAloneAfterPublishTrust(t *testing.T) {
 		t.Fatalf("publish-trust rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
 
-	content, err := BuildContentPush("example.org.", testSOA(1), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
+	content, err := buildContentPushNS("example.org.", testSOA(1), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -105,8 +105,8 @@ func TestPublishZoneAuthenticatesWithZSKAloneAfterPublishTrust(t *testing.T) {
 // TestPublishZoneRejectsRetiredZSK proves a ZSK that's since been
 // retired can no longer authenticate a publish-zone push on its own --
 // the scenario a hardcoded KSK-shaped key load used to accidentally let
-// through as a KSK-rollover attempt (see keys.go/handler.go's
-// findCandidateKey doc comments).
+// through as a KSK-rollover attempt (see update.go's
+// authenticate).
 func TestPublishZoneRejectsRetiredZSK(t *testing.T) {
 	s := newTestSazu("example.org.")
 	addr := serveThroughRealServer(t, s)
@@ -136,7 +136,7 @@ func TestPublishZoneRejectsRetiredZSK(t *testing.T) {
 		t.Fatalf("retire-zsk rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
 
-	content, err := BuildContentPush("example.org.", testSOA(1), nil, zsk, zskPriv, nil)
+	content, err := buildContentPushNS("example.org.", testSOA(1), nil, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestPublishZoneRemovesContentDroppedFromTheZoneFile(t *testing.T) {
 		t.Fatalf("publish-trust rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
 
-	withMail, err := BuildContentPush("example.org.", testSOA(1),
+	withMail, err := buildContentPushNS("example.org.", testSOA(1),
 		[]dns.RR{testA("www.example.org.", nil), testA("mail.example.org.", nil)}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
@@ -197,7 +197,7 @@ func TestPublishZoneRemovesContentDroppedFromTheZoneFile(t *testing.T) {
 		t.Fatalf("expected mail to be servable after the first push, got %d", len(got))
 	}
 
-	withoutMail, err := BuildContentPush("example.org.", testSOA(2), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
+	withoutMail, err := buildContentPushNS("example.org.", testSOA(2), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -253,7 +253,7 @@ func TestKSKRolloverNeverPurgesContentOrChain(t *testing.T) {
 		t.Fatalf("publish-trust rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
 
-	content, err := BuildContentPush("example.org.", testSOA(1), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
+	content, err := buildContentPushNS("example.org.", testSOA(1), []dns.RR{testA("www.example.org.", nil)}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}

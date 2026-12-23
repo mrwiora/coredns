@@ -93,9 +93,37 @@ type Validator struct {
 	// Anchors are the root trust anchors validation bootstraps from. Nil
 	// means RootTrustAnchors(), the built-in list.
 	Anchors []TrustAnchor
+
+	// AnchorFile, if set, is where the anchors come from instead.
+	AnchorFile *AnchorFile
+
+	// budget bounds the queries of one walk; nil is no bound.
+	budget *walkBudget
+
+	// addr maps a server address to the one to contact; tests set it.
+	addr func(string) string
 }
 
+// walkBudget bounds what one chain-of-trust walk may cost. The names below
+// the TLDs, and the name servers they point to, are chosen by whoever sent
+// the update.
+type walkBudget struct {
+	queries  int
+	deadline time.Time
+}
+
+const (
+	walkMaxQueries = 80
+	walkTimeout    = 30 * time.Second
+	// maxHostDepth bounds how deep resolving name servers' addresses may
+	// lead to resolving other name servers' addresses.
+	maxHostDepth = 3
+)
+
 func (v *Validator) anchors() []TrustAnchor {
+	if v.AnchorFile != nil {
+		return v.AnchorFile.Anchors()
+	}
 	if v.Anchors != nil {
 		return v.Anchors
 	}
@@ -118,67 +146,69 @@ func (v *Validator) VerifyChainOfTrust(zone string, candidateKey *dns.DNSKEY) er
 	if zone == "." {
 		return chainErr("verify", "cannot validate the root zone itself")
 	}
-	labels := dns.SplitDomainName(zone)
-	if len(labels) == 0 {
-		return chainErr("verify", "zone %q has no labels", zone)
-	}
+	walk := *v
+	walk.budget = &walkBudget{queries: walkMaxQueries, deadline: time.Now().Add(walkTimeout)}
+	return walk.verifyChain(zone, candidateKey)
+}
 
-	// Root -> TLD -> ... -> immediate parent, in descent order. For
-	// "example.org." (labels ["example","org"]) this is just ["org."];
-	// for a bare TLD target this is empty and the loop below is skipped
-	// entirely, since the TLD's own parent is the root itself.
-	var ancestors []string
-	for i := len(labels) - 1; i >= 1; i-- {
-		ancestors = append(ancestors, dns.Fqdn(strings.Join(labels[i:], ".")))
-	}
-
-	// Bootstrap: the root's own DNSKEY RRset, trusted directly via the
-	// hardcoded anchor rather than a DS record (the root has no parent).
-	log.Debugf("chain-of-trust for %s: fetching root DNSKEY from %d root hint(s)", zone, len(RootHints))
+// verifyChain walks from the root towards zone one label at a time. A label
+// needn't be a zone of its own ("co.jp" isn't, nor are most levels below
+// "ip6.arpa"): where the zone reached so far has no delegation, its servers
+// are asked about the next name too. Whether there is a delegation is learned
+// from unsigned answers, which is safe: what counts is that every DS RRset is
+// signed by the zone reached so far, and nothing below an undiscovered
+// delegation is.
+func (v *Validator) verifyChain(zone string, candidateKey *dns.DNSKEY) error {
+	// The root's DNSKEY RRset is trusted through the configured anchors, as
+	// the root has no parent.
 	servers := RootHints
-	trustedKeys, err := v.fetchAndVerifyDNSKEYAtRoot(servers)
+	keys, err := v.fetchAndVerifyDNSKEYAtRoot(servers)
 	if err != nil {
-		log.Debugf("chain-of-trust for %s: root DNSKEY fetch failed: %v", zone, err)
 		return err
 	}
-	log.Debugf("chain-of-trust for %s: root DNSKEY OK (%d key(s))", zone, len(trustedKeys))
 
-	for _, ancestor := range ancestors {
-		log.Debugf("chain-of-trust for %s: fetching DS for %s from %d server(s)", zone, ancestor, len(servers))
-		ds, err := v.fetchAndVerifyDS(ancestor, servers, trustedKeys)
-		if err != nil {
-			log.Debugf("chain-of-trust for %s: DS fetch for %s failed: %v", zone, ancestor, err)
+	labels := dns.SplitDomainName(zone)
+	for i := len(labels) - 1; i >= 0; i-- {
+		name := dns.Fqdn(strings.Join(labels[i:], "."))
+		ds, err := v.fetchAndVerifyDS(name, servers, keys)
+		noDS := errors.Is(err, errNoDSRecords)
+		if err != nil && !noDS {
 			return err
 		}
-		log.Debugf("chain-of-trust for %s: finding delegation servers for %s", zone, ancestor)
-		servers, err = v.fetchDelegationServers(ancestor, servers)
-		if err != nil {
-			log.Debugf("chain-of-trust for %s: delegation lookup for %s failed: %v", zone, ancestor, err)
-			return err
+		if name == zone {
+			if noDS {
+				return &ChainError{Op: "no-ds-published", Msg: "no DS record published yet for " + zone}
+			}
+			return matchCandidateDS(zone, ds, candidateKey)
 		}
-		log.Debugf("chain-of-trust for %s: fetching DNSKEY for %s from %d server(s)", zone, ancestor, len(servers))
-		trustedKeys, err = v.fetchAndVerifyDNSKEY(ancestor, servers, ds)
-		if err != nil {
-			log.Debugf("chain-of-trust for %s: DNSKEY fetch for %s failed: %v", zone, ancestor, err)
-			return err
-		}
-		log.Debugf("chain-of-trust for %s: %s verified (%d key(s))", zone, ancestor, len(trustedKeys))
-	}
 
-	// Final step: the immediate parent's DS answer for the actual target
-	// zone. This is what the candidate key must match -- no fetch of the
-	// target zone's own DNSKEY set.
-	log.Debugf("chain-of-trust for %s: fetching final DS from %d server(s)", zone, len(servers))
-	finalDS, err := v.fetchAndVerifyDS(zone, servers, trustedKeys)
-	if err != nil {
-		if errors.Is(err, errNoDSRecords) {
-			log.Debugf("chain-of-trust for %s: no DS published yet", zone)
-			return &ChainError{Op: "no-ds-published", Msg: "no DS record published yet for " + zone}
+		ns, addrs, err := v.fetchDelegation(name, servers)
+		if err != nil {
+			return err
 		}
-		log.Debugf("chain-of-trust for %s: final DS fetch failed: %v", zone, err)
-		return err
+		if noDS {
+			if len(ns) > 0 {
+				return chainErr("insecure-delegation", "%s is delegated without a DS record, so nothing below it can be validated", name)
+			}
+			log.Debugf("chain-of-trust for %s: %s is not a zone of its own", zone, name)
+			continue
+		}
+		if len(ns) == 0 {
+			return chainErr("delegation", "no NS records found to reach %s's own servers", name)
+		}
+		if len(addrs) == 0 {
+			addrs = v.resolveHosts(ns, 0)
+		}
+		if len(addrs) == 0 {
+			return chainErr("delegation", "no address found for any of %s's own servers", name)
+		}
+		if keys, err = v.fetchAndVerifyDNSKEY(name, addrs, ds); err != nil {
+			return err
+		}
+		servers = addrs
+		log.Debugf("chain-of-trust for %s: %s verified (%d key(s))", zone, name, len(keys))
 	}
-	return matchCandidateDS(zone, finalDS, candidateKey)
+	return chainErr("verify", "zone %q has no labels", zone)
 }
 
 // matchCandidateDS is VerifyChainOfTrust's final step: candidateKey must
@@ -235,7 +265,7 @@ func (v *Validator) fetchAndVerifyDNSKEYAtRoot(servers []string) ([]*dns.DNSKEY,
 	if !resp.Authoritative || resp.Rcode != dns.RcodeSuccess {
 		return nil, chainErr("root-dnskey", "root did not answer authoritatively for its own DNSKEY")
 	}
-	keys, sigs := splitKeysAndSigs(resp.Answer)
+	keys, sigs := splitKeysAndSigs(ownedBy(resp.Answer, "."))
 	if len(keys) == 0 {
 		return nil, chainErr("root-dnskey", "no DNSKEY records returned for the root")
 	}
@@ -276,7 +306,7 @@ func (v *Validator) fetchAndVerifyDNSKEY(zone string, servers []string, trustedD
 	if !resp.Authoritative || resp.Rcode != dns.RcodeSuccess {
 		return nil, chainErr("dnskey", "%s did not answer authoritatively for its own DNSKEY", zone)
 	}
-	keys, sigs := splitKeysAndSigs(resp.Answer)
+	keys, sigs := splitKeysAndSigs(ownedBy(resp.Answer, zone))
 	if len(keys) == 0 {
 		return nil, chainErr("dnskey", "no DNSKEY records found for %s", zone)
 	}
@@ -309,10 +339,7 @@ func (v *Validator) fetchAndVerifyDS(child string, servers []string, trustedKeys
 	if err != nil {
 		return nil, err
 	}
-	if !resp.Authoritative || resp.Rcode != dns.RcodeSuccess {
-		return nil, chainErr("ds", "%s did not answer authoritatively for its own DS", child)
-	}
-	dsRecords, sigs := splitDSAndSigs(resp.Answer)
+	dsRecords, sigs := splitDSAndSigs(ownedBy(resp.Answer, child))
 	if len(dsRecords) == 0 {
 		return nil, fmt.Errorf("%s: %w", child, errNoDSRecords)
 	}
@@ -323,84 +350,167 @@ func (v *Validator) fetchAndVerifyDS(child string, servers []string, trustedKeys
 	return dsRecords, nil
 }
 
-// fetchDelegationServers follows a referral for zone at parentServers to
-// find zone's own authoritative server addresses (NS + in-bailiwick glue).
-// No DO bit needed here -- NS is never a DNSSEC-covered type, so there is
-// no signature to check regardless.
-func (v *Validator) fetchDelegationServers(zone string, parentServers []string) ([]string, error) {
-	m := new(dns.Msg)
-	m.SetQuestion(zone, dns.TypeNS)
-	m.RecursionDesired = false
-
-	var resp *dns.Msg
-	var lastErr error
-	for _, server := range parentServers {
-		r, _, err := v.Client.Exchange(m, server)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		resp = r
-		break
+// fetchDelegation asks servers for zone's NS RRset and returns the name
+// servers and, as far as the answer has them, their addresses. No name
+// servers means that zone is not delegated. Nothing here is signed; see
+// verifyChain for why that is fine.
+func (v *Validator) fetchDelegation(zone string, servers []string) (ns, addrs []string, err error) {
+	resp, err := v.exchange(zone, dns.TypeNS, servers, func(m *dns.Msg) bool {
+		return m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError
+	})
+	if err != nil {
+		return nil, nil, chainErr("delegation", "%v", err)
 	}
-	if resp == nil {
-		return nil, chainErr("delegation", "no server for %s answered an NS query: %v", zone, lastErr)
-	}
-
-	nsNames := map[string]bool{}
-	for _, rr := range concatRR(resp.Answer, resp.Ns) {
-		if ns, ok := rr.(*dns.NS); ok && strings.EqualFold(ns.Hdr.Name, zone) {
-			nsNames[strings.ToLower(ns.Ns)] = true
-		}
-	}
-	if len(nsNames) == 0 {
-		return nil, chainErr("delegation", "no NS records found to reach %s's own servers", zone)
-	}
-
-	var addrs []string
-	for _, rr := range concatRR(resp.Answer, resp.Extra) {
-		switch rec := rr.(type) {
-		case *dns.A:
-			if nsNames[strings.ToLower(rec.Hdr.Name)] {
-				addrs = append(addrs, net.JoinHostPort(rec.A.String(), "53"))
-			}
-		case *dns.AAAA:
-			if nsNames[strings.ToLower(rec.Hdr.Name)] {
-				addrs = append(addrs, net.JoinHostPort(rec.AAAA.String(), "53"))
-			}
-		}
-	}
-	if len(addrs) == 0 {
-		return nil, chainErr("delegation", "no glue records found to reach %s's own servers", zone)
-	}
-	return addrs, nil
+	ns, addrs = delegationIn(resp, zone)
+	return ns, addrs, nil
 }
 
-// queryDO sends one EDNS0-DO query for qtype at name to each of servers in
-// turn, returning the first well-formed reply.
+// delegationIn returns the name servers resp gives for zone, and the
+// addresses it gives for them, IPv4 first.
+func delegationIn(resp *dns.Msg, zone string) (ns, addrs []string) {
+	names := map[string]bool{}
+	for _, rr := range concatRR(resp.Answer, resp.Ns) {
+		if r, ok := rr.(*dns.NS); ok && strings.EqualFold(r.Hdr.Name, zone) && !names[strings.ToLower(r.Ns)] {
+			names[strings.ToLower(r.Ns)] = true
+			ns = append(ns, strings.ToLower(r.Ns))
+		}
+	}
+	var v6 []string
+	for _, rr := range concatRR(resp.Answer, resp.Extra) {
+		if !names[strings.ToLower(rr.Header().Name)] {
+			continue
+		}
+		switch r := rr.(type) {
+		case *dns.A:
+			addrs = append(addrs, net.JoinHostPort(r.A.String(), "53"))
+		case *dns.AAAA:
+			v6 = append(v6, net.JoinHostPort(r.AAAA.String(), "53"))
+		}
+	}
+	return ns, append(addrs, v6...)
+}
+
+// resolveHosts looks up addresses of name servers their parent gave no glue
+// for, because their names are in another zone. The first name that has any
+// is enough.
+func (v *Validator) resolveHosts(hosts []string, depth int) []string {
+	if depth >= maxHostDepth {
+		return nil
+	}
+	for _, host := range hosts {
+		if addrs := v.resolveHost(host, depth); len(addrs) > 0 {
+			return addrs
+		}
+	}
+	return nil
+}
+
+// resolveHost resolves host's addresses iteratively from the root.
+func (v *Validator) resolveHost(host string, depth int) []string {
+	var addrs []string
+	servers, zone := RootHints, "."
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		for {
+			resp, err := v.exchange(host, qtype, servers, func(m *dns.Msg) bool {
+				return m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError
+			})
+			if err != nil {
+				break
+			}
+			for _, rr := range resp.Answer {
+				if !strings.EqualFold(rr.Header().Name, host) {
+					continue
+				}
+				switch r := rr.(type) {
+				case *dns.A:
+					addrs = append(addrs, net.JoinHostPort(r.A.String(), "53"))
+				case *dns.AAAA:
+					addrs = append(addrs, net.JoinHostPort(r.AAAA.String(), "53"))
+				}
+			}
+			// A referral must lead closer to host.
+			next := ""
+			for _, rr := range resp.Ns {
+				if owner := strings.ToLower(rr.Header().Name); rr.Header().Rrtype == dns.TypeNS &&
+					dns.IsSubDomain(owner, host) && owner != zone && dns.IsSubDomain(zone, owner) {
+					next = owner
+				}
+			}
+			if resp.Authoritative || next == "" {
+				break
+			}
+			ns, glue := delegationIn(resp, next)
+			if len(glue) == 0 {
+				glue = v.resolveHosts(ns, depth+1)
+			}
+			if len(glue) == 0 {
+				break
+			}
+			servers, zone = glue, next
+		}
+	}
+	return addrs
+}
+
+// queryDO queries servers for name/qtype with the DO bit, returning the
+// first authoritative answer. One that isn't, or is an error, only says that
+// this server is broken.
 func (v *Validator) queryDO(name string, qtype uint16, servers []string) (*dns.Msg, error) {
+	resp, err := v.exchange(name, qtype, servers, func(m *dns.Msg) bool {
+		return m.Authoritative && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError)
+	})
+	if err != nil {
+		return nil, chainErr("query", "%v", err)
+	}
+	return resp, nil
+}
+
+// exchange sends one query to each of servers in turn until one gives an
+// answer that accept accepts, over TCP where UDP truncates it.
+func (v *Validator) exchange(name string, qtype uint16, servers []string, accept func(*dns.Msg) bool) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(name), qtype)
-	m.SetEdns0(4096, true)
+	m.SetEdns0(1232, true)
 	m.RecursionDesired = false
 
-	var lastErr error
+	lastErr := fmt.Errorf("no servers given")
 	for _, server := range servers {
-		log.Debugf("querying %s for %s/%s (timeout %s)", server, name, dns.TypeToString[qtype], v.Client.Timeout)
-		start := time.Now()
-		resp, _, err := v.Client.Exchange(m, server)
+		client := *v.Client
+		if b := v.budget; b != nil {
+			if b.queries--; b.queries < 0 {
+				lastErr = fmt.Errorf("too many queries needed")
+				break
+			}
+			left := time.Until(b.deadline)
+			if left <= 0 {
+				lastErr = fmt.Errorf("took too long")
+				break
+			}
+			if client.Timeout > left {
+				client.Timeout = left
+			}
+		}
+		addr := server
+		if v.addr != nil {
+			addr = v.addr(server)
+		}
+		resp, _, err := client.Exchange(m, addr)
+		if err == nil && resp.Truncated {
+			client.Net = "tcp"
+			resp, _, err = client.Exchange(m, addr)
+		}
 		if err != nil {
-			log.Debugf("query to %s failed after %s: %v", server, time.Since(start), err)
+			log.Debugf("chain-of-trust: %s for %s/%s: %v", server, name, dns.TypeToString[qtype], err)
 			lastErr = err
 			continue
 		}
-		log.Debugf("query to %s answered in %s (rcode=%s)", server, time.Since(start), dns.RcodeToString[resp.Rcode])
+		if !accept(resp) {
+			lastErr = fmt.Errorf("%s answered %s, authoritative=%t", server, dns.RcodeToString[resp.Rcode], resp.Authoritative)
+			continue
+		}
 		return resp, nil
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no servers given")
-	}
-	return nil, chainErr("query", "no authoritative server for %s/%d answered: %v", name, qtype, lastErr)
+	return nil, fmt.Errorf("no usable answer for %s/%s: %w", name, dns.TypeToString[qtype], lastErr)
 }
 
 // verifyAnyRRSIG tries every RRSIG in sigs against every key in keyset
@@ -427,6 +537,18 @@ func verifyAnyRRSIG(owner string, rrset []dns.RR, covered uint16, sigs []*dns.RR
 		}
 	}
 	return fmt.Errorf("no RRSIG for %s verifies against the trusted key set", owner)
+}
+
+// ownedBy returns the records of rrs at name. The answer to a query can hold
+// others, and a valid signature on those says nothing about name.
+func ownedBy(rrs []dns.RR, name string) []dns.RR {
+	var out []dns.RR
+	for _, rr := range rrs {
+		if strings.EqualFold(rr.Header().Name, name) {
+			out = append(out, rr)
+		}
+	}
+	return out
 }
 
 func splitKeysAndSigs(rrs []dns.RR) ([]*dns.DNSKEY, []*dns.RRSIG) {

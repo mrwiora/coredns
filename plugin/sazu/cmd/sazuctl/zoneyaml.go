@@ -161,7 +161,8 @@ func yamlZoneToRRs(yz *yamlZoneFile, fallbackZone string) (*dns.SOA, []dns.RR, e
 		return nil, nil, fmt.Errorf("internal error: SOA line parsed as %T", soaRR)
 	}
 
-	rrs := make([]dns.RR, 0, len(yz.Records))
+	rrs := make([]dns.RR, 0, len(yz.Records)+1)
+	hasNS := false
 	for i, rec := range yz.Records {
 		if rec.Type == "" || rec.Value == "" {
 			return nil, nil, fmt.Errorf("record %d (name %q): type and value are required", i, rec.Name)
@@ -176,7 +177,13 @@ func yamlZoneToRRs(yz *yamlZoneFile, fallbackZone string) (*dns.SOA, []dns.RR, e
 		if err != nil {
 			return nil, nil, fmt.Errorf("record %d (name %q, type %q): %w", i, rec.Name, rec.Type, err)
 		}
+		hasNS = hasNS || rr.Header().Rrtype == dns.TypeNS && strings.EqualFold(rr.Header().Name, zone)
 		rrs = append(rrs, rr)
+	}
+	if !hasNS {
+		// Every zone needs NS records at its apex. soa.ns is one of its
+		// name servers by definition.
+		rrs = append(rrs, &dns.NS{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl}, Ns: soa.Ns})
 	}
 	return soa, rrs, nil
 }

@@ -1,0 +1,206 @@
+# SAZU end to end: a zone owner (client) pushes signed zones to a CoreDNS with
+# the sazu plugin (server). The third VM (parent) stands in for the DNS root,
+# two TLDs and their registrar, on the addresses the real root has, so that the
+# chain-of-trust checks run unmodified. On the client, unbound validates what
+# the server serves.
+#
+# Build first: tests/qemu-lab/build.sh. The VMs install dnsutils, unbound and
+# sqlite3 from Debian's mirrors.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: sazu
+description: SAZU server, client and private DNS root
+timeout: 45m
+
+networks:
+  - id: lan
+
+vms:
+  - { id: server, image: debian-minimal, lab: { network: lan } }
+  - { id: client, image: debian-minimal, lab: { network: lan } }
+  - { id: parent, image: debian-minimal, lab: { network: lan } }
+
+artifacts:
+  - id: bin
+    from: build/qemu-lab/bin.tar.gz
+    to: { vm: [server, client, parent], path: "${run.dir}/bin.tar.gz" }
+  - id: lab
+    from: tests/qemu-lab/
+    exclude: ["sazulab/"]
+    to: { vm: [server, client], path: "${run.dir}/lab/" }
+
+setup:
+  - id: install
+    vm: [server, client, parent]
+    run: tar -xzf bin.tar.gz -C /usr/local/bin && mkdir -p /etc/sazu /var/lib/sazu /var/lib/sink
+  - id: packages-client
+    vm: client
+    run: >-
+      export DEBIAN_FRONTEND=noninteractive;
+      apt-get update -q && apt-get install -qy --no-install-recommends bind9-dnsutils unbound procps &&
+      systemctl disable --now unbound
+    timeout: 10m
+  - id: packages-server
+    vm: server
+    run: >-
+      export DEBIAN_FRONTEND=noninteractive;
+      apt-get update -q && apt-get install -qy --no-install-recommends sqlite3 binutils
+    timeout: 10m
+  - id: parent-start
+    vm: parent
+    run: |
+      for a in 198.41.0.4 203.0.113.53 203.0.113.54; do ip addr add $a/32 dev lo; done
+      systemd-run --unit=lab-parent /usr/local/bin/sazulab parent -anchors /etc/sazu/root.ds
+      for i in $(seq 50); do [ -s /etc/sazu/root.ds ] && exit 0; sleep 0.2; done
+      journalctl -u lab-parent; exit 1
+  - id: anchor-server
+    copy: { from: { vm: parent, path: /etc/sazu/root.ds }, to: { vm: server, path: /etc/sazu/root.ds, mode: "0644" } }
+  - id: anchor-client
+    copy: { from: { vm: parent, path: /etc/sazu/root.ds }, to: { vm: client, path: /etc/sazu/root.ds, mode: "0644" } }
+  - id: certs
+    vm: server
+    run: sazulab certs -dir /etc/sazu -names server.lab,client.lab
+  - id: cert-copy
+    copy: { from: { vm: server, path: /etc/sazu/cert.pem }, to: { vm: client, path: /etc/sazu/cert.pem, mode: "0644" } }
+  - id: key-copy
+    copy: { from: { vm: server, path: /etc/sazu/key.pem }, to: { vm: client, path: /etc/sazu/key.pem, mode: "0600" }, secret: true }
+  - id: client-start
+    vm: client
+    env: { PARENT_IP: "${vm.parent.lab.ip}" }
+    run: |
+      set -e
+      for a in 198.41.0.4 203.0.113.53 203.0.113.54; do ip route replace $a/32 via "$PARENT_IP"; done
+      cp /etc/sazu/root.ds /etc/unbound/lab-root.ds
+      cp lab/client/unbound.conf /etc/unbound/lab.conf
+      printf '. 60 IN NS root.test.\nroot.test. 60 IN A 198.41.0.4\n' >/etc/unbound/lab-root.hints
+      systemd-run --unit=lab-sink /usr/local/bin/sazulab sink -dir /etc/sazu -out /var/lib/sink/alerts.log
+  - id: server-start
+    vm: server
+    env: { LAB_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+    run: |
+      set -e
+      printf 'LAB_IP=%s\nPARENT_IP=%s\n' "$LAB_IP" "$PARENT_IP" >/etc/sazu/env
+      cp lab/server/lab.corefile /etc/sazu/
+      cp lab/server/*.service /etc/systemd/system/
+      systemctl daemon-reload
+      systemctl enable --now coredns sazu-watchd
+
+suites:
+  - id: sazu
+    scenarios:
+      - id: onboarding
+        steps:
+          - id: server-up
+            wait:
+              vm: client
+              run: dig +time=2 +tries=1 @${vm.server.lab.ip} TXT _sazu-version.shop.test
+              until: { stdout: '"0"' }
+              timeout: 1m
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" onboarding'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: content
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" content'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: large-zone
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" large'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: automation
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" automation'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: keys
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" keys'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: monitoring
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" monitoring'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: rollover
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" rollover'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: reboot
+        steps:
+          - id: version-before
+            exec:
+              vm: client
+              run: dig +short @${vm.server.lab.ip} TXT _sazu-version.shop.test | tr -d '"' >work/version-before
+          - id: boot-id
+            exec:
+              vm: server
+              run: cp /proc/sys/kernel/random/boot_id boot-before && systemd-run --on-active=1 systemctl reboot
+          - id: rebooted
+            wait:
+              vm: server
+              run: '! cmp -s /proc/sys/kernel/random/boot_id boot-before && systemctl is-active coredns sazu-watchd'
+              until: { exit: 0 }
+              timeout: 3m
+          - id: serving
+            wait:
+              vm: client
+              run: dig +time=2 +tries=1 @${vm.server.lab.ip} SOA shop.test
+              until: { stdout: "status: NOERROR" }
+              timeout: 1m
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" persistence'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: attacks
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" attacks'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: decommission
+        steps:
+          - id: run
+            tap:
+              vm: client
+              run: '"$LT_RUN_DIR/lab/client/cases.sh" decommission'
+              env: { SERVER_IP: "${vm.server.lab.ip}", PARENT_IP: "${vm.parent.lab.ip}" }
+              timeout: 6m
+      - id: audit
+        steps:
+          - id: run
+            tap: { vm: server, run: '"$LT_RUN_DIR/lab/server/audit.sh"', timeout: 1m }
+
+teardown:
+  collect:
+    - { id: server-journal, vm: server, run: "journalctl --no-pager -u coredns -u sazu-watchd -n 400" }
+    - { id: parent-journal, vm: parent, run: "journalctl --no-pager -u lab-parent -n 100" }
+    - { id: alerts, vm: client, file: /var/lib/sink/alerts.log }

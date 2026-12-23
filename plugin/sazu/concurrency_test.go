@@ -112,7 +112,7 @@ func TestConcurrentUpdatesToDifferentZonesDoNotSerialize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating fast zone key: %v", err)
 	}
-	fastOnboard, err := BuildFullZonePush("fast.example.", synthesizeSOA("fast.example."), nil, fastKey, fastPriv, nil)
+	fastOnboard, err := buildFullZonePushNS("fast.example.", synthesizeSOA("fast.example."), nil, fastKey, fastPriv, nil)
 	if err != nil {
 		t.Fatalf("building fast zone onboarding push: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestConcurrentUpdatesToDifferentZonesDoNotSerialize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating slow zone key: %v", err)
 	}
-	slowOnboard, err := BuildFullZonePush("slow.example.", synthesizeSOA("slow.example."), nil, slowKey, slowPriv, nil)
+	slowOnboard, err := buildFullZonePushNS("slow.example.", synthesizeSOA("slow.example."), nil, slowKey, slowPriv, nil)
 	if err != nil {
 		t.Fatalf("building slow zone onboarding push: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestConcurrentUpdatesToDifferentZonesDoNotSerialize(t *testing.T) {
 	// slow.example.'s chain walk to finish.
 	fastSOA := synthesizeSOA("fast.example.")
 	fastSOA.Serial++
-	fastPush, err := BuildContentPush("fast.example.", fastSOA, []dns.RR{testA("www.fast.example.", net.IPv4(203, 0, 113, 10))}, fastKey, fastPriv, nil)
+	fastPush, err := buildContentPushNS("fast.example.", fastSOA, []dns.RR{testA("www.fast.example.", net.IPv4(203, 0, 113, 10))}, fastKey, fastPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestConcurrentUpdatesToSameZoneStillSerializeCorrectly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	onboard, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestConcurrentUpdatesToSameZoneStillSerializeCorrectly(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			push, err := BuildContentPush("example.org.", testSOA(uint32(2+i)),
+			push, err := buildContentPushNS("example.org.", testSOA(uint32(2+i)),
 				[]dns.RR{testA(fmt.Sprintf("rec%d.example.org.", i), net.IPv4(203, 0, 113, byte(i)))}, key, priv, nil)
 			if err != nil {
 				t.Errorf("building push %d: %v", i, err)

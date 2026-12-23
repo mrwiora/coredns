@@ -69,12 +69,12 @@ func main() {
 
 	validator := sazu.NewValidator()
 	if *trustAnchorPath != "" {
-		anchors, err := sazu.LoadTrustAnchors(*trustAnchorPath)
+		file, err := sazu.OpenAnchorFile(*trustAnchorPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sazu-watchd: -trust-anchor: %v\n", err)
 			os.Exit(1)
 		}
-		validator.Anchors = anchors
+		validator.AnchorFile = file
 	}
 	dnskeys := liveDNSKEYFetcher{Timeout: 5 * time.Second}
 	notifier := &Notifier{

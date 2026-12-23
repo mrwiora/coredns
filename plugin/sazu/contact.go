@@ -56,59 +56,49 @@ type ContactUpdate struct {
 	Addresses []string
 }
 
-// splitContactOps separates ops into the zone-content ops the rest of
-// this package already knows how to handle and, if present, the
-// registration-contact directive for zone. At most one contact directive
-// is meaningful per push; more than one is treated as malformed rather
-// than silently picking one, the same posture findCandidateKey takes for
-// a push carrying more than one candidate DNSKEY.
+// splitContactOps separates zone's contact directive, if present, from the
+// rest of ops: either TXT records to add, whose strings together are the new
+// addresses, or a delete that clears the contact. RRSIGs over the TXT RRset,
+// which a client may have made along with those of its zone, are dropped.
+// Anything else at the reserved name is an error.
 func splitContactOps(ops []dns.RR, zone string) (rest []dns.RR, update *ContactUpdate, err error) {
 	owner := contactOwnerName(zone)
 	rest = make([]dns.RR, 0, len(ops))
-	seen := false
+	var addrs []string
+	added, cleared := false, false
 	for _, rr := range ops {
 		h := rr.Header()
-		if strings.EqualFold(normalizeZone(h.Name), owner) && h.Rrtype == dns.TypeRRSIG {
-			// A naively-built client might run the contact TXT through the
-			// same signing path as real zone content (SignZoneContent
-			// signs whatever RRset it's handed, with no way to know this
-			// one is special) and send its RRSIG along too. Drop it
-			// silently rather than let an orphan signature for a record
-			// that will never be served slip into zone content -- it isn't
-			// zone content, so it never needs, or gets, a signature of its
-			// own; SIG(0) already authenticates the whole push.
-			if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeTXT {
-				continue
-			}
-		}
-		if !strings.EqualFold(normalizeZone(h.Name), owner) || h.Rrtype != dns.TypeTXT {
+		if !strings.EqualFold(h.Name, owner) {
 			rest = append(rest, rr)
 			continue
 		}
-		if seen {
-			return nil, nil, fmt.Errorf("more than one contact directive in update")
+		if sig, ok := rr.(*dns.RRSIG); ok && h.Class == dns.ClassINET && sig.TypeCovered == dns.TypeTXT {
+			continue
 		}
-		seen = true
-
+		txt, isTXT := rr.(*dns.TXT)
 		switch {
-		case h.Class == dns.ClassINET && h.Rdlength > 0:
-			txt, ok := rr.(*dns.TXT)
-			if !ok {
-				return nil, nil, fmt.Errorf("malformed contact record")
-			}
-			addrs, verr := validateContactAddresses(txt.Txt)
-			if verr != nil {
-				return nil, nil, verr
-			}
-			update = &ContactUpdate{Addresses: addrs}
-		case h.Class == dns.ClassNONE, (h.Class == dns.ClassANY && h.Rdlength == 0):
-			// §2.5.2/§2.5.4-shaped delete: clear the registered contact.
-			update = &ContactUpdate{}
+		case isTXT && h.Class == dns.ClassINET && h.Rdlength > 0:
+			added = true
+			addrs = append(addrs, txt.Txt...)
+		case h.Rrtype == dns.TypeTXT && (h.Class == dns.ClassNONE || h.Class == dns.ClassANY && h.Rdlength == 0):
+			cleared = true
 		default:
 			return nil, nil, fmt.Errorf("malformed contact directive")
 		}
 	}
-	return rest, update, nil
+	switch {
+	case added && cleared:
+		return nil, nil, fmt.Errorf("a contact directive either sets or clears the contact")
+	case added:
+		valid, err := validateContactAddresses(addrs)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rest, &ContactUpdate{Addresses: valid}, nil
+	case cleared:
+		return rest, &ContactUpdate{}, nil
+	}
+	return rest, nil, nil
 }
 
 // validateContactAddresses checks each address carries a scheme
@@ -125,6 +115,11 @@ func validateContactAddresses(addrs []string) ([]string, error) {
 		}
 		if !hasNonEmptySchemePrefix(a, "mailto:") && !hasNonEmptySchemePrefix(a, "https://") {
 			return nil, fmt.Errorf("contact address %q: must start with mailto: or https://", a)
+		}
+		// TXT strings hold any byte. A line break would turn one address
+		// into two in the database, the second unchecked.
+		if strings.ContainsFunc(a, func(r rune) bool { return r < ' ' || r == 0x7f || r == '\\' }) {
+			return nil, fmt.Errorf("contact address %q: control characters and backslashes are not allowed", a)
 		}
 		out = append(out, a)
 	}

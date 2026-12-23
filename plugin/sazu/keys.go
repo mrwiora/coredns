@@ -199,6 +199,29 @@ func (r *KeyRegistry) RetireZSK(zone string, keytag uint16) bool {
 	return false
 }
 
+// Apply makes the key change of one accepted update, in one step. ZSKs are
+// retired before new ones are added, since a new one may reuse the key tag
+// of one that leaves.
+func (r *KeyRegistry) Apply(zone string, c *KeyChange) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	z := normalizeZone(zone)
+	next := &ZoneKeys{}
+	if old := r.zones[z]; old != nil {
+		next.KSK = old.KSK
+		for _, zsk := range old.ZSKs {
+			if !containsTag(c.RetireZSKs, zsk.KeyTag()) {
+				next.ZSKs = append(next.ZSKs, zsk)
+			}
+		}
+	}
+	if c.PinKSK != nil {
+		next.KSK = &ManagedKey{DNSKEY: c.PinKSK, Role: RoleKSK, CanAuthenticateTx: true}
+	}
+	next.ZSKs = append(next.ZSKs, c.AddZSKs...)
+	r.zones[z] = next
+}
+
 // DeleteZone removes zone's entire key set -- KSK and every ZSK -- so a
 // subsequent Get sees no trace of it, the same as a zone this registry
 // has never heard of. Called only for a decommission directive

@@ -134,7 +134,7 @@ func (n *Notifier) sendEmail(to string, alert Alert) error {
 				"the zone's current KSK. It was proven only by a DS record at the parent.\n\n"+
 				"If you didn't request it, your registrar account may be compromised: cancel it now with\n"+
 				"  sazuctl cancel-rollover -zone %s -ksk-key <current KSK> -target <server>\n"+
-				"and secure the registrar account. It completes on its own once the hold-down has passed.\n",
+				"and secure the registrar account. It can be completed once the hold-down has passed.\n",
 				alert.Expires.UTC().Format(time.RFC3339), alert.KeyTag, alert.Zone)
 		}
 	case AlertSignatureExpiry:
@@ -144,8 +144,10 @@ func (n *Notifier) sendEmail(to string, alert Alert) error {
 		} else {
 			subject = fmt.Sprintf("SAZU: %s signatures expire %s", alert.Zone, alert.Expires.UTC().Format("2006-01-02 15:04 MST"))
 			body += fmt.Sprintf("The zone's earliest RRSIG expires at %s.\n"+
-				"This server never re-signs anything: unless a fresh publish-zone push arrives before then,\n"+
-				"validating resolvers will start treating the zone as bogus (SERVFAIL).\n",
+				"This server never re-signs anything: unless it is renewed before then,\n"+
+				"validating resolvers will start treating the zone as bogus (SERVFAIL).\n"+
+				"Run 'sazuctl publish-zone' for the zone's content. The signature over its DNSKEY RRset\n"+
+				"is only renewed by 'sazuctl renew-keys', with the KSK.\n",
 				alert.Expires.UTC().Format(time.RFC3339))
 		}
 	case AlertZSKMissing:

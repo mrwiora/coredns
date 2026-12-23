@@ -1,0 +1,12 @@
+[Unit]
+Description=SAZU delegation monitor
+After=coredns.service
+
+[Service]
+Environment=SSL_CERT_FILE=/etc/sazu/cert.pem
+ExecStart=/usr/local/bin/sazu-watchd -db /var/lib/sazu/sazu.db -interval 5s -trust-anchor /etc/sazu/root.ds -smtp-addr client.lab:25 -smtp-from sazu@server.lab -webhook-allow-private
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

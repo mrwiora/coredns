@@ -186,7 +186,7 @@ func TestOnboardedZoneServesRRSIGsWithDOBit(t *testing.T) {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -240,7 +240,7 @@ func buildUnsignedFirstContactPush(t *testing.T, zone string, key *dns.DNSKEY, p
 	m := new(dns.Msg)
 	m.SetUpdate(dns.Fqdn(zone))
 	soa := synthesizeSOA(zone)
-	rrs := []dns.RR{testA("www."+dns.Fqdn(zone), net.IPv4(203, 0, 113, 10))}
+	rrs := []dns.RR{apexNS(zone), testA("www."+dns.Fqdn(zone), net.IPv4(203, 0, 113, 10))}
 	adds := append([]dns.RR{key, soa}, rrs...)
 	m.Insert(adds)
 	now := time.Now()
@@ -296,7 +296,7 @@ func TestRequireValidRRSIGsRejectsExpiredContentWithSpecificDiagnostic(t *testin
 	}
 	dnskeyRR := &dns.DNSKEY{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
 		Flags: key.Flags, Protocol: key.Protocol, Algorithm: key.Algorithm, PublicKey: key.PublicKey}
-	adds := []dns.RR{dnskeyRR, testSOA(1), testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
+	adds := []dns.RR{dnskeyRR, testSOA(1), apexNS("example.org."), testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
 
 	now := time.Now()
 	// Zone content signed with an already-expired validity window.
@@ -345,7 +345,7 @@ func TestOnboardFullPushThenQuery(t *testing.T) {
 		&dns.NS{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: "ns1.example.org."},
 		testA("www.example.org.", net.IPv4(203, 0, 113, 10)),
 	}
-	push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -525,7 +525,7 @@ func TestPartialPushIsRefusedAndNSECChainSurvives(t *testing.T) {
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
 	fullPush := func() {
 		t.Helper()
-		push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+		push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 		if err != nil {
 			t.Fatalf("building full push: %v", err)
 		}
@@ -604,7 +604,7 @@ func onboardExampleOrg(t *testing.T, addr string, _ *Sazu) *dns.DNSKEY {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -731,7 +731,7 @@ func TestOnboardWithWeakAlgorithmKeyIsRejected(t *testing.T) {
 // the full-zone quota (tracked independently) is unaffected.
 func TestRateLimiterExceededRejectsFurtherKeyManagementPushes(t *testing.T) {
 	s := newTestSazu("example.org.")
-	s.RateLimiter = NewRateLimiter(DefaultFullPushesPerDay, 1)
+	s.RateLimiter = NewRateLimiter(DefaultFullPushesPerDay, 2) // onboarding is a control change too
 	addr := serveThroughRealServer(t, s)
 
 	key, priv, err := GenerateEd25519Key("example.org.", true)
@@ -739,7 +739,7 @@ func TestRateLimiterExceededRejectsFurtherKeyManagementPushes(t *testing.T) {
 		t.Fatalf("generating key: %v", err)
 	}
 	soa := testSOA(1)
-	onboardPush, err := BuildFullZonePush("example.org.", soa, nil, key, priv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", soa, nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -824,7 +824,7 @@ func TestIPRateLimiterCoversScanningAcrossManyDistinctZoneNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	push, err := BuildFullZonePush("fourth.example.", synthesizeSOA("fourth.example."), nil, key, priv, nil)
+	push, err := buildFullZonePushNS("fourth.example.", synthesizeSOA("fourth.example."), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -862,7 +862,7 @@ func TestIPRateLimiterCountsEveryUpdateAttemptNotJustFirstContact(t *testing.T) 
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -971,7 +971,7 @@ func TestPartialPushAfterOnboardingIsRefused(t *testing.T) {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	onboard, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -1029,7 +1029,7 @@ func TestPartialPushFromWrongKeyRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	onboard, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -1088,7 +1088,7 @@ func TestOnboardDeniedWithNoDSPublishedGivesDiagnostic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	push, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -1128,7 +1128,7 @@ func TestOnboardDeniedWithKeyMismatchGivesDiagnostic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	push, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -1168,7 +1168,7 @@ func TestOnboardDeniedForOtherChainReasonsCarriesNoDiagnostic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	push, err := BuildFullZonePush("example.org.", testSOA(1), nil, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", testSOA(1), nil, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -1204,7 +1204,7 @@ func TestKeyRolloverSwitchesToNewKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating old key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -1269,7 +1269,7 @@ func TestKeyRolloverFailsWithoutADSForTheNewKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating old key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -1289,13 +1289,10 @@ func TestKeyRolloverFailsWithoutADSForTheNewKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating new key: %v", err)
 	}
-	rollover := new(dns.Msg)
-	rollover.SetQuestion("example.org.", dns.TypeSOA)
-	rollover.Opcode = dns.OpcodeUpdate
-	rollover.Insert([]dns.RR{
-		&dns.DNSKEY{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-			Flags: newKey.Flags, Protocol: newKey.Protocol, Algorithm: newKey.Algorithm, PublicKey: newKey.PublicKey},
-	})
+	rollover, err := BuildKSKRolloverPush("example.org.", []*dns.DNSKEY{oldKey}, oldKey, newKey, newPriv)
+	if err != nil {
+		t.Fatalf("building rollover push: %v", err)
+	}
 	now = time.Now()
 	rolloverWire, err := SignUpdate(rollover, newKey, newPriv, now.Add(-time.Minute), now.Add(time.Hour))
 	if err != nil {
@@ -1331,7 +1328,7 @@ func TestKeyRolloverRejectedForWeakAlgorithm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating old key: %v", err)
 	}
-	onboardPush, err := BuildFullZonePush("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", testSOA(1), nil, oldKey, oldPriv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -1396,7 +1393,7 @@ func onboard(t *testing.T, addr, zone string) *dns.DNSKEY {
 		Hdr: dns.RR_Header{Name: "www." + dns.Fqdn(zone), Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
 		A:   net.IPv4(203, 0, 113, 10),
 	}}
-	push, err := BuildFullZonePush(zone, soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS(zone, soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push for %s: %v", zone, err)
 	}
@@ -1586,7 +1583,7 @@ func TestContactRegistrationRidesOrdinaryPushAndIsNeverServed(t *testing.T) {
 	}
 	soa := testSOA(1)
 	rrs := []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}
-	onboardPush, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	onboardPush, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}

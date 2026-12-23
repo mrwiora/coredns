@@ -96,8 +96,11 @@ didn't sign.**
   ZSKs.
 - Content changes are full-zone replacements only, so a push can't leave
   the denial-of-existence chain describing content that no longer exists.
-- A push that isn't a valid zone (RFC 2181 §5.2/§10.1, RFC 6672 §2.4) is
-  refused.
+- A push that isn't a valid zone (`checkZoneContent`), or whose NSEC/NSEC3
+  chain is incomplete or wrong (`checkDenialChain`), is refused, so a stolen
+  or misconfigured ZSK can't take the denial proofs away.
+- A DNSKEY change applies to the served RRset and to the keys the server
+  trusts together (`planKeyChange`), so a removed ZSK stops working at once.
 
 **Threat: someone with access to the host's `db` file changes stored
 content.**
@@ -127,8 +130,13 @@ content.**
 
 - The audit trail records every transaction, accepted or rejected, with
   the key tag and role that authenticated it (`AuditEntry`), so with
-  several ZSKs it shows which signer pushed what. A decommissioned zone's
-  audit rows are kept.
+  several ZSKs it shows which signer pushed what. For an accepted control
+  change it keeps the signed message itself, which proves who authorized it.
+  The key of an onboarding or rollover is recorded as `candidate` unless the
+  message is accepted. A decommissioned zone's audit rows are kept.
+- Not recorded: rate and transport rejections, and messages over UDP that no
+  registered key signed, since those could flood the log from spoofed
+  addresses.
 - **Gap**: the audit trail isn't tamper-evident — no hash chaining,
   append-only enforcement or external attestation. Anyone with write
   access to the `db` file can change it. It is an operational record, not
@@ -148,7 +156,17 @@ content.**
 - `IPRateLimiter` caps UPDATE attempts per source address (IPv6 per /64)
   before any signature work.
 - `RateLimiter`'s per-zone quotas (content and key management, separately)
-  bound authenticated churn, checked before the chain-of-trust walk.
+  bound authenticated churn. Only registered keys, and a candidate KSK that
+  passed the chain-of-trust check, are charged: anyone can sign with a key
+  of their own, and must not be able to use up a zone's quota.
+- `ChainLimiter` bounds the chain-of-trust walks one source can cause per
+  zone, and each walk has a query and time budget (`walkBudget`). A walk
+  doesn't hold the zone's lock, so it can't delay the owner's updates.
+- Segments of a large push are stored only for registered keys, one push per
+  zone, with a size limit per push and in total and a timeout
+  (`SegmentStore`).
+- Answering looks names up in a per-zone index, so a query costs the same in
+  a large zone as in a small one.
 - Onboarding and KSK rollover — the operations that trigger outbound
   queries — are refused over UDP, so spoofed addresses can't evade the
   per-address limit.
@@ -160,6 +178,9 @@ content.**
 - **Gap**: the limiters are per process and in memory; several instances
   (`SAZU-CLUSTER.md`) would multiply every quota by the instance count.
 - **Gap**: `audit_log` has no retention policy and grows without bound.
+- **Operational risk**: the KSK's signature over the DNSKEY RRset isn't
+  renewed by content pushes. If the owner forgets `sazuctl renew-keys`, the
+  zone goes bogus; `sazu-watchd` warns the contact beforehand.
 - **Operational risk**: a stale root trust anchor fails closed — onboarding
   and rollover stop for every zone at once after a root KSK rollover. Use
   a `trust_anchor` file kept current (e.g. by `unbound-anchor`).

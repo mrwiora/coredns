@@ -256,7 +256,7 @@ func TestContentPushWithNonIncreasingSerialIsRejected(t *testing.T) {
 
 	push := func(serial uint32, ip byte) *dns.Msg {
 		t.Helper()
-		m, err := BuildContentPush("example.org.", testSOA(serial), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, ip))}, zsk, zskPriv, nil)
+		m, err := buildContentPushNS("example.org.", testSOA(serial), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, ip))}, zsk, zskPriv, nil)
 		if err != nil {
 			t.Fatalf("BuildContentPush: %v", err)
 		}

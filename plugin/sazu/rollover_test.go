@@ -177,7 +177,7 @@ func TestCoSignatureByAnotherKeyDoesNotSkipTheHoldDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = impostor
-	expectRefusedWith(t, "rollover with a forged co-signature", sendRaw(t, addr, signNow(t, m, newKSK, newPriv)), dns.RcodeRefused, statusErrRolloverPending)
+	expectRefusedWith(t, "rollover with a forged co-signature", sendRaw(t, addr, signNow(t, m, newKSK, newPriv)), dns.RcodeRefused, statusErrSigInvalid)
 }
 
 // TestPendingRolloverSurvivesRestart: the hold-down's start is persisted,

@@ -70,7 +70,7 @@ func TestSendOverHTTPRoundTrips(t *testing.T) {
 			// branches, neither of which a bare RcodeRefused with no
 			// status reaches.
 			httpsClient = ts.Client()
-			err := sendOverHTTP("example.org.", wire, nil, ts.URL)
+			_, err := sendOverHTTP("example.org.", wire, nil, ts.URL)
 			if c.wantErr && err == nil {
 				t.Fatalf("expected an error for rcode %s, got nil", dns.RcodeToString[c.rcode])
 			}

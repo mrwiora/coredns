@@ -67,19 +67,26 @@ func TestStatusIsReportedAsExtendedDNSError(t *testing.T) {
 	}
 }
 
-// TestEveryStatusHasAnEDECode keeps edeCodes in step with the status
-// codes: anything unmapped would silently be reported as 0 (Other).
-func TestEveryStatusHasAnEDECode(t *testing.T) {
-	other := map[string]bool{statusErrStaleSerial: true, statusErrStaleVersion: true, statusErrSIG0LifetimeTooLong: true, statusErrInvalidZoneContent: true}
-	for _, st := range []string{
-		statusErrNoDSPublished, statusErrUnknownSigner, statusErrSigInvalid, statusErrWeakAlgorithm, statusErrWeakDSDigest,
-		statusErrQuotaExceeded, statusErrRateLimited, statusErrTransportNotAllowed, statusErrStaleSerial,
-		statusErrFirstContactNeedsKSK, statusErrExpiredSignature, statusErrDecommissionRequiresKSK, statusErrRequiresKSK,
-		statusErrFullZoneRequired, statusErrDNSKEYSetMismatch, statusErrVersionRequired, statusErrStaleVersion,
-		statusErrSIG0LifetimeTooLong, statusErrRolloverPending, statusErrInvalidZoneContent,
+// TestEDECodes: §10's mapping of status codes to INFO-CODEs.
+func TestEDECodes(t *testing.T) {
+	for _, tc := range []struct {
+		rcode  int
+		status string
+		want   uint16
+	}{
+		{dns.RcodeRefused, statusErrWeakAlgorithm, dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm},
+		{dns.RcodeRefused, statusErrWeakDSDigest, dns.ExtendedErrorCodeUnsupportedDSDigestType},
+		{dns.RcodeRefused, statusErrSigInvalid, dns.ExtendedErrorCodeDNSBogus},
+		{dns.RcodeRefused, statusErrExpiredSignature, dns.ExtendedErrorCodeSignatureExpired},
+		{dns.RcodeRefused, statusErrStaleSerial, dns.ExtendedErrorCodeProhibited},
+		{dns.RcodeRefused, statusErrSIG0LifetimeTooLong, dns.ExtendedErrorCodeProhibited},
+		{dns.RcodeRefused, statusErrInvalidZoneContent, dns.ExtendedErrorCodeProhibited},
+		{dns.RcodeNXRrset, statusErrStaleSerial, dns.ExtendedErrorCodeOther},
+		{dns.RcodeNXRrset, statusErrStaleVersion, dns.ExtendedErrorCodeOther},
+		{dns.RcodeSuccess, StatusSegmentStored, dns.ExtendedErrorCodeOther},
 	} {
-		if _, mapped := edeCodes[st]; !mapped && !other[st] {
-			t.Errorf("status %s has no EDE mapping", st)
+		if got := edeCode(tc.rcode, tc.status); got != tc.want {
+			t.Errorf("%s with %s: INFO-CODE %d, want %d", tc.status, dns.RcodeToString[tc.rcode], got, tc.want)
 		}
 	}
 }
@@ -90,7 +97,7 @@ func TestSignatureFailureNamesTheRRset(t *testing.T) {
 	s := newTestSazu("example.org.")
 	addr := serveThroughRealServer(t, s)
 	_, _, zsk, zskPriv := onboardKSKAndZSK(t, addr)
-	m, err := BuildContentPush("example.org.", testSOA(5), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}, zsk, zskPriv, nil)
+	m, err := buildContentPushNS("example.org.", testSOA(5), []dns.RR{testA("www.example.org.", net.IPv4(203, 0, 113, 10))}, zsk, zskPriv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package sazu
 import (
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -16,35 +17,52 @@ import (
 // right stored record for each negative answer (lookup.go).
 
 // CanonicalCompare orders a and b per RFC 4034 §6.1 ("Canonical DNS Name
-// Order"): labels compare from most-significant (rightmost) to least,
-// case-insensitively (US-ASCII only), with a name that is a proper
-// right-hand suffix of another sorting first. Returns a value whose sign
-// indicates order, the way strings.Compare's does (not necessarily
-// exactly -1/0/1).
-//
-// Implemented over dns.SplitDomainName's label strings rather than
-// decoded wire bytes -- correct for the plain ASCII hostnames SAZU zones
-// actually contain, but not a general-purpose implementation: a label
-// using a \DDD numeric escape (RFC 1035 §5.1) for a byte outside normal
-// printable ASCII compares by its literal escaped text, not the byte it
-// represents, which no real SAZU deployment will ever need to push.
+// Order"): labels compare as byte strings from the rightmost to the
+// leftmost, with US-ASCII letters lowercased, and a name that is a proper
+// suffix of another sorts first. Returns a value whose sign indicates order,
+// the way strings.Compare's does.
 func CanonicalCompare(a, b string) int {
-	la, lb := reversedLabels(a), reversedLabels(b)
-	for i := 0; i < len(la) && i < len(lb); i++ {
-		if c := strings.Compare(la[i], lb[i]); c != 0 {
-			return c
-		}
-	}
-	return len(la) - len(lb)
+	return slices.Compare(reversedLabels(a), reversedLabels(b))
 }
 
+// reversedLabels returns name's labels, rightmost first, lowercased and with
+// the escapes of the presentation format (RFC 1035 §5.1) resolved: "\." or
+// "\001" stand for one byte, which is what sorts.
 func reversedLabels(name string) []string {
 	labels := dns.SplitDomainName(dns.Fqdn(name))
 	out := make([]string, len(labels))
 	for i, l := range labels {
-		out[len(labels)-1-i] = strings.ToLower(l)
+		l = strings.ToLower(l)
+		if strings.Contains(l, `\`) {
+			l = unescapeLabel(l)
+		}
+		out[len(labels)-1-i] = l
 	}
 	return out
+}
+
+func unescapeLabel(l string) string {
+	out := make([]byte, 0, len(l))
+	for i := 0; i < len(l); i++ {
+		if l[i] != '\\' || i+1 == len(l) {
+			out = append(out, l[i])
+			continue
+		}
+		if i+3 < len(l) {
+			if n, err := strconv.ParseUint(l[i+1:i+4], 10, 8); err == nil {
+				b := byte(n)
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				out = append(out, b)
+				i += 3
+				continue
+			}
+		}
+		i++
+		out = append(out, l[i])
+	}
+	return string(out)
 }
 
 // SortNamesCanonically sorts names in place in RFC 4034 §6.1 order.
@@ -63,18 +81,11 @@ func CoveringOwner(name string, sortedOwners []string) (owner string, ok bool) {
 		return "", false
 	}
 	name = strings.ToLower(dns.Fqdn(name))
-	best := -1
-	for i, o := range sortedOwners {
-		if CanonicalCompare(o, name) < 0 {
-			best = i
-			continue
-		}
-		break // sortedOwners is ascending -- nothing further can improve "best"
+	i := sort.Search(len(sortedOwners), func(i int) bool { return CanonicalCompare(sortedOwners[i], name) >= 0 })
+	if i == 0 {
+		i = len(sortedOwners) // wraps around the end of the chain
 	}
-	if best == -1 {
-		return sortedOwners[len(sortedOwners)-1], true // wraps around the end of the chain
-	}
-	return sortedOwners[best], true
+	return sortedOwners[i-1], true
 }
 
 // denialTTL is the TTL of a zone's NSEC, NSEC3 and NSEC3PARAM records:

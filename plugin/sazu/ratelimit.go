@@ -54,52 +54,96 @@ func NewRateLimiter(fullPerDay, keyMgmtPerDay int) *RateLimiter {
 	}
 }
 
-// Allow reports whether a push of the given kind (full content, or
-// key-management) for zone is within quota. If so, it records the push
-// immediately as part of the same call -- check-and-record atomically
-// under one lock, so two concurrent callers can't both observe "still
-// room" for what is really only one remaining slot. Call this only for
-// a push that has already passed authentication (SIG(0)): a quota is a
-// bound on legitimate churn, not an identity check, and counting
-// unauthenticated attempts against a zone's own quota would let anyone
-// lock a customer out of their own zone with no proof of control over
-// it at all.
+// Allow is AllowPush for a push of one kind: full content, or key
+// management.
 func (r *RateLimiter) Allow(zone string, full bool) bool {
+	return r.AllowPush(zone, full, !full)
+}
+
+// AllowPush reports whether a push for zone is within quota: the content
+// quota if it carries content, the key-management quota if it is a control
+// change, both if it is both. If so, it is recorded in the same step, so
+// two concurrent callers can't both take the last slot; if not, nothing is
+// recorded. Call it only for a push by a key already proven to belong to
+// the zone -- registered, or matched by the parent's DS. Anything else
+// would let anyone use up a zone's quota.
+func (r *RateLimiter) AllowPush(zone string, content, control bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	bucket, limit := r.keyManagement, r.keyMgmtPerDay
-	if full {
-		bucket, limit = r.full, r.fullPerDay
-	}
 	now := r.now()
 	sweepIfDue(&r.lastSwept, r.window, now, r.full, r.keyManagement)
-	return slidingWindowAllow(bucket, normalizeZone(zone), limit, r.window, now)
+	zone = normalizeZone(zone)
+	if content && slidingWindowCount(r.full, zone, r.window, now) >= r.fullPerDay ||
+		control && slidingWindowCount(r.keyManagement, zone, r.window, now) >= r.keyMgmtPerDay {
+		return false
+	}
+	if content {
+		r.full[zone] = append(r.full[zone], now)
+	}
+	if control {
+		r.keyManagement[zone] = append(r.keyManagement[zone], now)
+	}
+	return true
 }
 
-// slidingWindowAllow is the check-and-record primitive both RateLimiter
-// (per-zone, daily) and IPRateLimiter (per-source-IP, per-minute) share:
-// does key have fewer than limit recorded events within window of now?
-// If so, record one and return true. Compacts bucket[key] in place,
-// dropping anything outside the window, before counting -- safe because
-// the write index never runs ahead of the read index (only entries
-// already read are ever re-appended). Callers are responsible for their
-// own locking; this touches the map and slice directly with none of its
-// own.
+// DefaultChainAttemptsPerHour is how many chain-of-trust checks one source
+// may cause for one zone per hour.
+const DefaultChainAttemptsPerHour = 20
+
+// ChainLimiter bounds the chain-of-trust checks of onboarding and KSK
+// rollover attempts, per zone and source address. The key behind such an
+// attempt is still unproven, so it is counted here instead of against the
+// zone's quota: whoever causes them only locks themselves out.
+type ChainLimiter struct {
+	mu        sync.Mutex
+	perHour   int
+	seen      map[string][]time.Time
+	lastSwept time.Time
+}
+
+// NewChainLimiter returns a ChainLimiter allowing perHour checks per zone
+// and source address, per rolling hour.
+func NewChainLimiter(perHour int) *ChainLimiter {
+	return &ChainLimiter{perHour: perHour, seen: make(map[string][]time.Time)}
+}
+
+// Allow reports whether another check for zone caused by remoteAddr is
+// within the limit, recording it if so.
+func (c *ChainLimiter) Allow(zone, remoteAddr string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	sweepIfDue(&c.lastSwept, time.Hour, now, c.seen)
+	return slidingWindowAllow(c.seen, normalizeZone(zone)+" "+rateLimitKey(remoteAddr), c.perHour, time.Hour, now)
+}
+
+// slidingWindowAllow reports whether key has fewer than limit events
+// within window of now, and if so records one. Callers lock.
 func slidingWindowAllow(bucket map[string][]time.Time, key string, limit int, window time.Duration, now time.Time) bool {
+	if slidingWindowCount(bucket, key, window, now) >= limit {
+		return false
+	}
+	bucket[key] = append(bucket[key], now)
+	return true
+}
+
+// slidingWindowCount returns how many events key has within window of now,
+// dropping older ones from bucket. Callers lock.
+func slidingWindowCount(bucket map[string][]time.Time, key string, window time.Duration, now time.Time) int {
+	times, ok := bucket[key]
+	if !ok {
+		return 0
+	}
 	cutoff := now.Add(-window)
-	kept := bucket[key][:0]
-	for _, t := range bucket[key] {
+	kept := times[:0]
+	for _, t := range times {
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
 	}
-	if len(kept) >= limit {
-		bucket[key] = kept
-		return false
-	}
-	bucket[key] = append(kept, now)
-	return true
+	bucket[key] = kept
+	return len(kept)
 }
 
 // sweepIfDue garbage-collects every bucket's stale entries at most once

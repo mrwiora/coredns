@@ -2,6 +2,7 @@ package sazu
 
 import (
 	"crypto"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -105,62 +106,41 @@ func VerifySignedRRsets(candidates []*dns.DNSKEY, ops []dns.RR, zclass uint16, n
 	return VerifySignedRRsetsSplit(candidates, nil, ops, zclass, now)
 }
 
+// errExpiredSignature: an RRSIG verifies but is outside its validity window.
+var errExpiredSignature = errors.New("RRSIG is outside its validity window")
+
 // VerifySignedRRsetsSplit is the check serveUpdate runs on every update
-// (content verification is mandatory; SIG(0) alone only proves who sent
-// an update, never that what it carries will validate once served):
+// (SIG(0) only proves who sent an update, never that what it carries will
+// validate once served):
 //
-//   - every non-RRSIG Add-shaped RRset among ops that is the zone's
-//     authoritative data must have at least one covering RRSIG, also
-//     present in ops, that verifies and is within its validity window at
-//     now. The NS RRset at a delegation point and glue below it are not
-//     the zone's authoritative data and must not be signed (RFC 4035
-//     §2.2); the zone cuts are those of the pushed content;
-//   - an apex DNSKEY RRset may only be covered by a key in
-//     dnskeySigners (the zone's KSK), every other RRset by any key in
-//     candidates. A validating resolver accepts a DNSKEY RRset only
-//     when it is signed by a key the parent's DS matches (RFC 4035
-//     §5.2) -- accepting a ZSK's RRSIG over it here would store and
-//     serve a zone this server considers valid but every validating
-//     resolver treats as bogus. nil dnskeySigners means "same as
-//     candidates" (VerifySignedRRsets' single-key behavior);
-//   - every Add-shaped RRSIG in ops must itself cover an RRset added by
-//     the same update and verify against a key permitted for that
-//     RRset. Without this, an extra, unverifiable RRSIG could ride along
-//     next to a valid one and be stored and served beside it -- or
-//     replace an earlier valid signature by the same signer (see
-//     replaceRRSIG).
+//   - every RRset ops adds that is the zone's authoritative data must be
+//     covered by an RRSIG in ops. The NS RRset at a delegation point and
+//     glue below it must not be (RFC 4035 §2.2); the zone cuts are those of
+//     the pushed content;
+//   - every RRSIG in ops must cover an RRset ops adds, verify against a key
+//     permitted to sign it, and be within its validity window at now. An
+//     extra bad one is no better than a missing one: it would be served
+//     beside, or instead of, the good one;
+//   - an apex DNSKEY RRset may only be signed by a key in dnskeySigners (the
+//     zone's KSK), every other RRset by any key in candidates. A validating
+//     resolver accepts a DNSKEY RRset only from a key the parent's DS
+//     matches (RFC 4035 §5.2). nil dnskeySigners means "same as candidates".
 //
-// Delete-shaped ops are ignored -- there's no established convention
-// for "signing" a deletion. Ops are otherwise expected to be
-// wire-accurate (Class/Rdlength reflecting what was actually unpacked),
-// the same precondition EvaluatePrerequisites and ApplyUpdateOps
-// document. Callers must additionally make sure the added records are
-// the complete RRset as it will be served (serveUpdate does for the
-// DNSKEY RRset, the only one an update can change without replacing the
-// whole zone), since the signature is verified over the records the
-// update carries.
+// Deletes are ignored. The caller must make sure the added records are each
+// RRset as it will be served, since that is what the signatures are verified
+// over.
 //
-// On failure, also returns a SAZU status code when the failure is
-// specific enough to warrant one: statusErrExpiredSignature if a
-// covering RRSIG was found that is otherwise completely legitimate but
-// simply falls outside its own inception/expiration window, as opposed
-// to "" for the more generic "no valid RRSIG at all" case.
+// On failure it also returns a SAZU status code where one is more specific
+// than ERR_SIG_INVALID, or "".
 func VerifySignedRRsetsSplit(candidates, dnskeySigners []*dns.DNSKEY, ops []dns.RR, zclass uint16, now time.Time) (string, error) {
 	if dnskeySigners == nil {
 		dnskeySigners = candidates
 	}
-	signersFor := func(rrtype uint16) []*dns.DNSKEY {
-		if rrtype == dns.TypeDNSKEY {
-			return dnskeySigners
-		}
-		return candidates
-	}
 
-	adds := make([]dns.RR, 0, len(ops))
-	sigs := make([]*dns.RRSIG, 0)
+	var adds []dns.RR
+	var sigs []*dns.RRSIG
 	for _, rr := range ops {
-		h := rr.Header()
-		if h.Class != zclass {
+		if rr.Header().Class != zclass {
 			continue
 		}
 		if sig, ok := rr.(*dns.RRSIG); ok {
@@ -169,81 +149,62 @@ func VerifySignedRRsetsSplit(candidates, dnskeySigners []*dns.DNSKEY, ops []dns.
 		}
 		adds = append(adds, rr)
 	}
-
 	groups := groupRRsets(adds)
-	apex := zoneApex(adds)
-	cuts := zoneCuts(apex, adds)
+	byKey := make(map[rrsetKey][]dns.RR, len(groups))
 	for _, group := range groups {
 		h := group[0].Header()
-		if !isAuthoritativeRRset(h.Name, h.Rrtype, apex, cuts) {
-			continue
-		}
-		ok, expired := anySignatureVerifies(group, h.Rrtype, sigs, signersFor(h.Rrtype), now)
-		if !ok {
-			if expired {
-				return statusErrExpiredSignature, fmt.Errorf(
-					"sazu: RRSIG covering %s/%s is outside its validity window", h.Name, dns.TypeToString[h.Rrtype])
-			}
-			return "", fmt.Errorf("sazu: no valid RRSIG covers %s/%s", h.Name, dns.TypeToString[h.Rrtype])
-		}
+		byKey[rrsetKey{name: strings.ToLower(h.Name), rtype: h.Rrtype}] = group
 	}
+	apex := zoneApex(adds)
+	cuts := zoneCuts(apex, adds)
 
+	covered := make(map[rrsetKey]bool, len(groups))
 	for _, sig := range sigs {
-		var group []dns.RR
-		for _, g := range groups {
-			if g[0].Header().Rrtype == sig.TypeCovered && strings.EqualFold(g[0].Header().Name, sig.Hdr.Name) {
-				group = g
-				break
-			}
-		}
+		name, rtype := strings.ToLower(sig.Hdr.Name), dns.TypeToString[sig.TypeCovered]
+		k := rrsetKey{name: name, rtype: sig.TypeCovered}
+		group := byKey[k]
 		if group == nil {
-			return "", fmt.Errorf("sazu: RRSIG at %s covers %s, but this update adds no such RRset",
-				sig.Hdr.Name, dns.TypeToString[sig.TypeCovered])
+			return "", fmt.Errorf("sazu: RRSIG at %s covers %s, but this update adds no such RRset", name, rtype)
 		}
-		if !isAuthoritativeRRset(sig.Hdr.Name, sig.TypeCovered, apex, cuts) {
-			return "", fmt.Errorf("sazu: RRSIG at %s covers %s, which is delegation or glue data and must not be signed (RFC 4035 §2.2)",
-				sig.Hdr.Name, dns.TypeToString[sig.TypeCovered])
+		if !isAuthoritativeRRset(name, sig.TypeCovered, apex, cuts) {
+			return "", fmt.Errorf("sazu: RRSIG at %s covers %s, which is delegation or glue data and must not be signed (RFC 4035 §2.2)", name, rtype)
 		}
-		verified := false
-		for _, k := range signersFor(sig.TypeCovered) {
-			if sig.KeyTag == k.KeyTag() && sig.Algorithm == k.Algorithm && sig.Verify(k, group) == nil {
-				verified = true
-				break
-			}
+		signers := candidates
+		if sig.TypeCovered == dns.TypeDNSKEY {
+			signers = dnskeySigners
 		}
-		if !verified {
-			return "", fmt.Errorf("sazu: RRSIG at %s over %s (key tag %d) does not verify against a key allowed to sign that RRset",
-				sig.Hdr.Name, dns.TypeToString[sig.TypeCovered], sig.KeyTag)
+		if !signatureVerifies(sig, group, signers) {
+			return "", fmt.Errorf("sazu: RRSIG at %s over %s (key tag %d) does not verify against a key allowed to sign that RRset", name, rtype, sig.KeyTag)
+		}
+		if !sig.ValidityPeriod(now) {
+			return statusErrExpiredSignature, fmt.Errorf("sazu: %s/%s: %w", name, rtype, errExpiredSignature)
+		}
+		covered[k] = true
+	}
+	for _, group := range groups {
+		h := group[0].Header()
+		if isAuthoritativeRRset(h.Name, h.Rrtype, apex, cuts) && !covered[rrsetKey{name: strings.ToLower(h.Name), rtype: h.Rrtype}] {
+			return "", fmt.Errorf("sazu: no valid RRSIG covers %s/%s", h.Name, dns.TypeToString[h.Rrtype])
 		}
 	}
 	return "", nil
 }
 
-// anySignatureVerifies reports whether any sig in sigs both covers rrset
-// and actually verifies against any key in candidates within its
-// validity window (ok), and separately whether a cryptographically
-// valid but expired (or not-yet-valid) match was seen along the way
-// (expired) -- checked in that order (crypto first) specifically so a
-// signature that fails crypto for its own reasons is never mistaken for
-// merely expired.
-func anySignatureVerifies(rrset []dns.RR, covered uint16, sigs []*dns.RRSIG, candidates []*dns.DNSKEY, now time.Time) (ok, expired bool) {
-	for _, sig := range sigs {
-		if sig.TypeCovered != covered || !strings.EqualFold(sig.Hdr.Name, rrset[0].Header().Name) {
-			continue
-		}
-		for _, candidate := range candidates {
-			if sig.KeyTag != candidate.KeyTag() || sig.Algorithm != candidate.Algorithm {
-				continue
-			}
-			if err := sig.Verify(candidate, rrset); err != nil {
-				continue
-			}
-			if !sig.ValidityPeriod(now) {
-				expired = true
-				continue
-			}
-			return true, false
+// signatureVerifies reports whether sig is a signature over rrset by one of
+// signers. Its label count must be that of the owner name itself: a lower one
+// marks a wildcard expansion (RFC 4035 §5.3.2), which nothing in a zone is.
+func signatureVerifies(sig *dns.RRSIG, rrset []dns.RR, signers []*dns.DNSKEY) bool {
+	labels := dns.CountLabel(sig.Hdr.Name)
+	if strings.HasPrefix(sig.Hdr.Name, "*.") {
+		labels--
+	}
+	if int(sig.Labels) != labels {
+		return false
+	}
+	for _, k := range signers {
+		if sig.KeyTag == k.KeyTag() && sig.Algorithm == k.Algorithm && sig.Verify(k, rrset) == nil {
+			return true
 		}
 	}
-	return false, expired
+	return false
 }

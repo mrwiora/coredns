@@ -52,31 +52,7 @@ func BuildNSEC3Chain(soa *dns.SOA, adds []dns.RR, opts NSEC3Options) []dns.RR {
 		Salt:       opts.Salt,
 	}
 
-	typesByName, cuts := denialTypes(apex, adds)
-	typesByName[apex][dns.TypeNSEC3PARAM] = true
-	insecure := func(name string) bool { return cuts[name] && !typesByName[name][dns.TypeDS] }
-	if opts.OptOut {
-		for name := range typesByName {
-			if insecure(name) {
-				delete(typesByName, name)
-			}
-		}
-	}
-	signed := make(map[string]bool, len(typesByName))
-	for name := range typesByName {
-		signed[name] = !insecure(name)
-	}
-	// Empty non-terminals between each name and the apex.
-	for name := range signed {
-		for n := name; n != apex; {
-			i, _ := dns.NextLabel(n, 0)
-			n = n[i:]
-			if _, ok := typesByName[n]; ok || n == "" {
-				break
-			}
-			typesByName[n] = map[uint16]bool{}
-		}
-	}
+	typesByName := nsec3Names(apex, adds, opts.OptOut)
 
 	type hashedName struct{ hash, name string }
 	hashed := make([]hashedName, 0, len(typesByName))
@@ -92,10 +68,6 @@ func BuildNSEC3Chain(soa *dns.SOA, adds []dns.RR, opts NSEC3Options) []dns.RR {
 
 	out := make([]dns.RR, 0, len(hashed)+1)
 	for i, h := range hashed {
-		types := typesByName[h.name]
-		if signed[h.name] {
-			types[dns.TypeRRSIG] = true
-		}
 		out = append(out, &dns.NSEC3{
 			Hdr:        dns.RR_Header{Name: h.hash + "." + apex, Rrtype: dns.TypeNSEC3, Class: dns.ClassINET, Ttl: ttl},
 			Hash:       dns.SHA1,
@@ -105,10 +77,43 @@ func BuildNSEC3Chain(soa *dns.SOA, adds []dns.RR, opts NSEC3Options) []dns.RR {
 			Salt:       opts.Salt,
 			HashLength: 20, // SHA-1, the only hash RFC 5155 defines
 			NextDomain: hashed[(i+1)%len(hashed)].hash,
-			TypeBitMap: sortedTypes(types),
+			TypeBitMap: sortedTypes(typesByName[h.name]),
 		})
 	}
 	return append(out, param)
+}
+
+// nsec3Names returns the names a zone's NSEC3 chain describes and the types
+// each one's bitmap lists: authoritative names, delegations and empty
+// non-terminals. With optOut, delegations without a DS, and empty
+// non-terminals only they create, are left out.
+func nsec3Names(apex string, adds []dns.RR, optOut bool) map[string]map[uint16]bool {
+	typesByName, cuts := denialTypes(apex, adds)
+	typesByName[apex][dns.TypeNSEC3PARAM] = true
+	owners := make([]string, 0, len(typesByName))
+	for name, types := range typesByName {
+		if cuts[name] && !types[dns.TypeDS] {
+			if optOut {
+				delete(typesByName, name)
+				continue
+			}
+		} else {
+			types[dns.TypeRRSIG] = true
+		}
+		owners = append(owners, name)
+	}
+	// Empty non-terminals between each name and the apex.
+	for _, name := range owners {
+		for n := name; n != apex; {
+			i, _ := dns.NextLabel(n, 0)
+			n = n[i:]
+			if _, ok := typesByName[n]; ok || n == "" {
+				break
+			}
+			typesByName[n] = map[uint16]bool{}
+		}
+	}
+	return typesByName
 }
 
 // NextCloserName returns the "next closer name" (RFC 5155 §7.2.1) on the
@@ -134,16 +139,9 @@ func CoveringHash(hash string, sortedHashes []string) (string, bool) {
 	if len(sortedHashes) == 0 {
 		return "", false
 	}
-	best := -1
-	for i, h := range sortedHashes {
-		if h < hash {
-			best = i
-			continue
-		}
-		break
+	i := sort.SearchStrings(sortedHashes, hash)
+	if i == 0 {
+		i = len(sortedHashes)
 	}
-	if best == -1 {
-		return sortedHashes[len(sortedHashes)-1], true
-	}
-	return sortedHashes[best], true
+	return sortedHashes[i-1], true
 }

@@ -15,7 +15,7 @@ import (
 // accepted -- shared setup for every ZSK test below.
 func onboardWithKSK(t *testing.T, addr string, ksk *dns.DNSKEY, kskPriv ed25519.PrivateKey) {
 	t.Helper()
-	onboard, err := BuildFullZonePush("example.org.", testSOA(1), nil, ksk, kskPriv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", testSOA(1), nil, ksk, kskPriv, nil)
 	if err != nil {
 		t.Fatalf("building onboarding push: %v", err)
 	}
@@ -42,7 +42,7 @@ func contentPush(t *testing.T, addr, zone string, rrs []dns.RR, signKey *dns.DNS
 	t.Helper()
 	soa := synthesizeSOA(zone)
 	soa.Serial = atomic.AddUint32(&testSerialCounter, 1)
-	m, err := BuildContentPush(zone, soa, rrs, signKey, signPriv, nil)
+	m, err := buildContentPushNS(zone, soa, rrs, signKey, signPriv, nil)
 	if err != nil {
 		t.Fatalf("BuildContentPush: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestFirstContactRejectsNonKSKCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	onboard, err := BuildFullZonePush("example.org.", testSOA(1), nil, zskShaped, zskPriv, nil)
+	onboard, err := buildFullZonePushNS("example.org.", testSOA(1), nil, zskShaped, zskPriv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}

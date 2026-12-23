@@ -32,8 +32,15 @@ type AuditEntry struct {
 	// already lets each hold its own independently-revocable key, and
 	// this is the other half -- knowing, after the fact, which one
 	// actually sent a given push.
+	//
+	// KeyRole is "KSK" or "ZSK", or "candidate" for a key that signed the
+	// message but wasn't shown to belong to the zone; "" when KeyTag is nil.
 	KeyTag  *uint16
-	KeyRole string // "KSK" or "ZSK" (see KeyRole.String()); "" when KeyTag is nil
+	KeyRole string
+
+	// Message is the UPDATE exactly as received and signed, for an accepted
+	// control change: the proof of who authorized it. Nil otherwise.
+	Message []byte
 }
 
 // newTransactionID returns a fresh random UUID (v4, RFC 4122), used to

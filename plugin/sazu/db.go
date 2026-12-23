@@ -62,7 +62,8 @@ CREATE INDEX IF NOT EXISTS rrs_zone_name_type ON rrs(zone, name, rrtype);
 -- which is exactly the kind of attempt an audit trail exists to remember.
 -- key_tag/key_role identify the key whose verified SIG(0) signature
 -- authenticated this transaction -- both NULL when it never got that far
--- (see AuditEntry's own doc comment).
+-- (see AuditEntry's own doc comment). message is the signed UPDATE itself,
+-- kept for accepted control changes only.
 CREATE TABLE IF NOT EXISTS audit_log (
 	id          TEXT PRIMARY KEY,
 	zone        TEXT NOT NULL,
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 	status      TEXT NOT NULL,
 	at          INTEGER NOT NULL,
 	key_tag     INTEGER,
-	key_role    TEXT
+	key_role    TEXT,
+	message     BLOB
 );
 CREATE INDEX IF NOT EXISTS audit_log_zone_at ON audit_log(zone, at);
 
@@ -143,27 +145,39 @@ func Open(path string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("creating schema in %s: %w", path, err)
 	}
-	db := &DB{sql: sqlDB}
-	return db, nil
+	if err := addMissingColumns(sqlDB); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("updating schema in %s: %w", path, err)
+	}
+	return &DB{sql: sqlDB}, nil
+}
+
+// addMissingColumns brings a database created by an earlier version up to
+// date: CREATE TABLE IF NOT EXISTS leaves an existing table as it is.
+func addMissingColumns(sqlDB *sql.DB) error {
+	var n int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('audit_log') WHERE name = 'message'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := sqlDB.Exec(`ALTER TABLE audit_log ADD COLUMN message BLOB`)
+	return err
 }
 
 // Close closes the underlying database connection.
 func (db *DB) Close() error { return db.sql.Close() }
 
-// KeyChange describes a KeyRegistry mutation for CommitUpdate to persist
-// alongside the rest of an UPDATE transaction, atomically -- at most one
-// field is normally set per real transaction (that's what serveUpdate's
-// own logic guarantees: a single push is either first contact, a KSK
-// rollover, a ZSK registration, a ZSK retirement, or none of those), but
-// CommitUpdate itself doesn't assume that; it just applies whichever are
-// non-nil.
+// KeyChange is what one update does to a zone's keys: applied to memory by
+// KeyRegistry.Apply and to disk by CommitUpdate.
 type KeyChange struct {
-	// PinKSK is set on first contact or a successful §8.2 KSK rollover.
+	// PinKSK is set at first contact and on a KSK rollover (§8.2).
 	PinKSK *dns.DNSKEY
-	// AddZSK is set when this push registers a new optional ZSK.
-	AddZSK *ManagedKey
-	// RetireZSK, if non-nil, is the key tag of a ZSK this push removed.
-	RetireZSK *uint16
+	// AddZSKs are newly registered ZSKs.
+	AddZSKs []*ManagedKey
+	// RetireZSKs are the key tags of the ZSKs that leave.
+	RetireZSKs []uint16
 }
 
 // CommitUpdate persists one accepted UPDATE transactionally: optionally
@@ -196,6 +210,12 @@ func (db *DB) CommitUpdateWithVersion(zone string, version *uint64, keyChange *K
 	}
 
 	if keyChange != nil {
+		// Retired keys go first: a new key may have the same key tag.
+		for _, keytag := range keyChange.RetireZSKs {
+			if _, err := tx.Exec(`DELETE FROM keys WHERE zone = ? AND keytag = ? AND role = 'ZSK'`, zone, keytag); err != nil {
+				return fmt.Errorf("retiring ZSK: %w", err)
+			}
+		}
 		if newKSK := keyChange.PinKSK; newKSK != nil {
 			// A rollover's new KSK usually has a different key tag than
 			// the one it replaces -- PRIMARY KEY (zone, keytag) would
@@ -214,7 +234,7 @@ func (db *DB) CommitUpdateWithVersion(zone string, version *uint64, keyChange *K
 				return fmt.Errorf("pinning KSK: %w", err)
 			}
 		}
-		if zsk := keyChange.AddZSK; zsk != nil {
+		for _, zsk := range keyChange.AddZSKs {
 			canAuth := 0
 			if zsk.CanAuthenticateTx {
 				canAuth = 1
@@ -225,11 +245,6 @@ func (db *DB) CommitUpdateWithVersion(zone string, version *uint64, keyChange *K
 				zone, zsk.KeyTag(), zsk.DNSKEY.Flags, zsk.DNSKEY.Protocol, zsk.DNSKEY.Algorithm, zsk.DNSKEY.PublicKey, canAuth, now,
 			); err != nil {
 				return fmt.Errorf("registering ZSK: %w", err)
-			}
-		}
-		if keytag := keyChange.RetireZSK; keytag != nil {
-			if _, err := tx.Exec(`DELETE FROM keys WHERE zone = ? AND keytag = ? AND role = 'ZSK'`, zone, *keytag); err != nil {
-				return fmt.Errorf("retiring ZSK: %w", err)
 			}
 		}
 	}
@@ -771,8 +786,8 @@ func (db *DB) LoadContact(zone string) ([]string, bool, error) {
 // the client.
 func (db *DB) RecordTransaction(entry AuditEntry) error {
 	_, err := db.sql.Exec(
-		`INSERT INTO audit_log (id, zone, remote_addr, rcode, status, at, key_tag, key_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.ID, entry.Zone, entry.RemoteAddr, entry.Rcode, entry.Status, entry.At.Unix(), entry.KeyTag, nullIfEmpty(entry.KeyRole),
+		`INSERT INTO audit_log (id, zone, remote_addr, rcode, status, at, key_tag, key_role, message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.ID, entry.Zone, entry.RemoteAddr, entry.Rcode, entry.Status, entry.At.Unix(), entry.KeyTag, nullIfEmpty(entry.KeyRole), entry.Message,
 	)
 	return err
 }
@@ -794,7 +809,7 @@ func nullIfEmpty(s string) any {
 // pushes recently."
 func (db *DB) RecentTransactions(zone string, limit int) ([]AuditEntry, error) {
 	rows, err := db.sql.Query(
-		`SELECT id, zone, remote_addr, rcode, status, at, key_tag, key_role FROM audit_log WHERE zone = ? ORDER BY at DESC, rowid DESC LIMIT ?`,
+		`SELECT id, zone, remote_addr, rcode, status, at, key_tag, key_role, message FROM audit_log WHERE zone = ? ORDER BY at DESC, rowid DESC LIMIT ?`,
 		zone, limit,
 	)
 	if err != nil {
@@ -808,7 +823,7 @@ func (db *DB) RecentTransactions(zone string, limit int) ([]AuditEntry, error) {
 		var at int64
 		var keyTag sql.NullInt64
 		var keyRole sql.NullString
-		if err := rows.Scan(&e.ID, &e.Zone, &e.RemoteAddr, &e.Rcode, &e.Status, &at, &keyTag, &keyRole); err != nil {
+		if err := rows.Scan(&e.ID, &e.Zone, &e.RemoteAddr, &e.Rcode, &e.Status, &at, &keyTag, &keyRole, &e.Message); err != nil {
 			return nil, err
 		}
 		e.At = time.Unix(at, 0)

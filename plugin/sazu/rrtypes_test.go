@@ -229,7 +229,7 @@ func TestServeAndVerifyAcrossTypicalRRTypes(t *testing.T) {
 	}
 
 	soa := testSOA(1)
-	push, err := BuildFullZonePush("example.org.", soa, rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", soa, rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestRequireValidRRSIGsAcceptsEveryTypicalRRType(t *testing.T) {
 	for _, tc := range cases {
 		rrs = append(rrs, tc.rr("example.org."))
 	}
-	push, err := BuildFullZonePush("example.org.", testSOA(1), rrs, key, priv, nil)
+	push, err := buildFullZonePushNS("example.org.", testSOA(1), rrs, key, priv, nil)
 	if err != nil {
 		t.Fatalf("building push: %v", err)
 	}

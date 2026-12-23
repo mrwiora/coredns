@@ -106,8 +106,8 @@ func BuildFullZonePushSplitNSEC3(zone string, soa *dns.SOA, rrs []dns.RR, ksk *d
 //
 // The transaction itself (SIG(0), via SignUpdate) must also be signed by
 // ksk -- first contact only ever trusts the SEP-flagged (KSK-shaped) key
-// among a push's candidates to authenticate it (see handler.go's
-// findCandidateKey).
+// among a push's candidates to authenticate it (see update.go's
+// authenticate).
 func BuildTrustPush(zone string, ksk *dns.DNSKEY, kskSigner crypto.Signer, zsk *dns.DNSKEY) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeSOA)
@@ -189,6 +189,25 @@ func buildDNSKEYRRsetPush(zone string, current, want []*dns.DNSKEY, signer *dns.
 	if err != nil {
 		return nil, err
 	}
+	m.Insert(signed)
+	return m, nil
+}
+
+// BuildRenewKeysPush builds an UPDATE that signs a zone's DNSKEY RRset again
+// without changing it, valid for validity from now. current is the set the
+// zone serves; ksk must be its KSK, which also has to sign the transaction.
+func BuildRenewKeysPush(zone string, current []*dns.DNSKEY, ksk *dns.DNSKEY, kskPriv crypto.Signer, validity time.Duration) (*dns.Msg, error) {
+	keys := make([]dns.RR, len(current))
+	for i, k := range current {
+		keys[i] = dnskeyRRAt(zone, k)
+	}
+	now := time.Now()
+	signed, err := SignZoneContent(keys, ksk, kskPriv, now.Add(-DefaultSignatureInceptionSkew), now.Add(validity))
+	if err != nil {
+		return nil, err
+	}
+	m := new(dns.Msg)
+	m.SetUpdate(dns.Fqdn(zone))
 	m.Insert(signed)
 	return m, nil
 }
