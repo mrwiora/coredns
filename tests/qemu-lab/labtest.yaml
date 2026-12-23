@@ -26,7 +26,6 @@ artifacts:
     to: { vm: [server, client, parent], path: "${run.dir}/bin.tar.gz" }
   - id: lab
     from: tests/qemu-lab/
-    exclude: ["sazulab/"]
     to: { vm: [server, client], path: "${run.dir}/lab/" }
 
 setup:
